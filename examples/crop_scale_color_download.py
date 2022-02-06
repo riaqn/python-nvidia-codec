@@ -73,8 +73,9 @@ def test(deviceID, path):
     cvt = None
     position = timedelta()
     for picture, pts in bar:
-        if pts > position.total_seconds() * stream.time_base + stream.start_time:
-            bar.set_description(f'{position}')
+        time = timedelta(seconds = float((pts - stream.start_time) * stream.time_base))
+        bar.set_description(f'{time}')        
+        if time > position:
             position += timedelta(seconds=10) # take a screenshot for every 10 sec
             surface = picture.map(stream=s)
             if cvt is None:
@@ -95,7 +96,7 @@ def test(deviceID, path):
                 # for best performance, we have a fixed cpu array for downloading
                 array_rgb = np.ndarray(shape = target_shape, dtype=np.uint8)
                 cvt = color.Converter(surface, surface.format, space, range, target_template=surface_rgb, target_format=target_format)
-            cvt(surface, surface_rgb)
+            cvt(surface, surface_rgb, stream=s)
             surface_rgb.get_async(s, array_rgb)
             s.synchronize()
             # the downloaded array is 3*h*w
@@ -104,7 +105,7 @@ def test(deviceID, path):
             arr = np.moveaxis(array_rgb, 0, -1)
             log.debug(arr.shape)
             img = Image.fromarray(arr, mode='RGB')
-            img.save('dump.jpg')
+            img.save(f'{time}.jpg')
             surface.free() # drop the reference to the surface to free up the slot
         picture.free() # drop reference to picture to free up slot
 
