@@ -10,16 +10,23 @@ import cupy
 url = 'sample.mkv'
 screenshot = Screenshot(url)
 print(screenshot.start_time, screenshot.duration)
-cuda = torch.device('cuda:1')
-stream = torch.cuda.Stream()
+cuda = torch.device('cuda')
+# cuda = torch.device('cuda:1')
+# stream = torch.cuda.Stream()
 
 
+
+
+# with torch.cuda.device(cuda):
+    # with cupy.cuda.Device(cuda.index):
 arr = torch.empty((screenshot.height, screenshot.width, 3), dtype=torch.uint8, device=cuda)
-with torch.cuda.device(cuda):
-    with cupy.cuda.Device(1):
-        with torch.cuda.stream(stream):
-            with cupy.cuda.ExternalStream(extract_stream_ptr(stream)):
-                screenshot.shoot(timedelta(minutes=60), arr)
-                print(arr.shape)
-                k = arr.cpu().numpy()
-                Image.fromarray(k).show()
+print(arr.stride())
+        # with torch.cuda.stream(stream):
+            # with cupy.cuda.ExternalStream(extract_stream_ptr(stream)):
+screenshot.shoot(timedelta(seconds=3601), arr)
+
+print(arr.shape)
+k = arr.cpu().numpy()
+
+# stream.synchronize()
+Image.fromarray(k).save('text1.png')
