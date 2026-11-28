@@ -301,6 +301,17 @@ class VideoTrack:
         r = self._color_space
         return default if r == AVColorSpace.UNSPECIFIED else r
 
+    def guessed_color_space(self):
+        """The YCbCr matrix to convert with: the stream's tag if it has one,
+        otherwise the convention every player follows for untagged video —
+        BT.709 for HD-sized frames (at least 1280 wide or more than 576
+        tall), BT.601 for anything smaller."""
+        tag = self.color_space()
+        if tag != AVColorSpace.UNSPECIFIED:
+            return tag
+        hd = self.width >= 1280 or self.height > 576
+        return AVColorSpace(AVColorSpace.BT709 if hd else AVColorSpace.BT470BG)
+
     def color_range(self, default=AVColorRange.UNSPECIFIED):
         r = self._color_range
         return default if r == AVColorRange.UNSPECIFIED else r

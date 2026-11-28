@@ -265,11 +265,19 @@ class BaseDecoder:
             ]
             if not mismatches:
                 return self.decode_create_info.ulNumDecodeSurfaces
-            else:
-                diff = ", ".join(f"{k}: {old} -> {new}" for k, old, new in mismatches)
-                raise Exception(
-                    f"decoder already initialized with different format: {diff}"
-                )
+            diff = ", ".join(f"{k}: {old} -> {new}" for k, old, new in mismatches)
+            if self.video_format.codec != vf.codec:
+                # the parser itself is per-codec; nothing to recreate
+                raise Exception(f"codec changed mid-stream: {diff}")
+            # The stream switched resolution / chroma format / bit depth. By
+            # the time the parser reports the new sequence it has already
+            # displayed every picture of the old one, so the old decoder can
+            # be replaced — once nobody is still using its pictures.
+            log.info(f"sequence changed mid-stream ({diff}); recreating the decoder")
+            self.before_reconfigure()
+            with cuda.Device(self.device):
+                cuda.check(nvcuvid.cuvidDestroyDecoder(self.cuvid_decoder))
+            self.cuvid_decoder = CUvideodecoder()
         memmove(byref(self.video_format), byref(vf), sizeof(CUVIDEOFORMAT))
 
         caps = CUVIDDECODECAPS(
@@ -330,7 +338,11 @@ class BaseDecoder:
         }
 
         decision |= self.decide(p)
-        c = decision["cropping"](self.height, self.width)
+        # The picture size of THIS sequence, straight from the parser — not
+        # self.height / self.width, which subclasses may answer from container
+        # metadata while no decoder exists (as is the case right here).
+        da = vf.display_area
+        c = decision["cropping"](da.bottom - da.top, da.right - da.left)
         target_height, target_width = decision["target_size"](
             c["bottom"] - c["top"], c["right"] - c["left"]
         )
@@ -363,7 +375,6 @@ class BaseDecoder:
             decision["surface_format"] in supported_surface_formats
         ), f"surface format {decision['surface_format']} not supported for codec {caps.eCodecType} chroma {caps.eChromaFormat} depth {caps.nBitDepthMinus8 + 8}"
         assert decision["num_surfaces"] >= 0, "number of surfaces must be non-negative"
-        da = vf.display_area
         display_area = SRECT(
             left=da.left + c["left"],
             top=da.top + c["top"],
@@ -462,6 +473,12 @@ class BaseDecoder:
         """NVDEC is reclaiming picture slot idx. After this returns,
         slot ownership is transferred back to NVDEC."""
         raise NotImplementedError
+
+    def before_reconfigure(self):
+        """The stream changed format and the NVDEC decoder is about to be
+        destroyed and recreated. Must only return once no Picture or Surface
+        of the current decoder is in use any more."""
+        pass
 
     def post_decode(self, pic):
         """NVDEC is releasing picture slot for display.

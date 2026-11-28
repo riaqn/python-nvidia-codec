@@ -20,7 +20,7 @@ from ..ffmpeg.include.libavutil import (
 from .compat import av2cuda, extract_stream_ptr
 from ..core.decode import BaseDecoder, Picture, Surface
 from ..ffmpeg.common import AVException
-from .color import convert, to_yuv420p
+from .color import convert, rotate_yuv420p, to_yuv420p
 from .demux import VideoTrack
 from .. import NoFrameError
 
@@ -192,6 +192,17 @@ class Decoder(BaseDecoder):
             for which the GPU only offers 16-bit output (10-bit AV1, 10-bit
             4:4:4 HEVC) use it regardless. Both paths produce the same RGB
             range; the 16-bit one keeps the extra precision for float dtypes.
+        autorotate: Apply the container's display rotation (track.rotation,
+            multiples of 90 degrees) to every frame, so footage stored
+            sideways comes out upright. Off by default: a quarter turn swaps
+            the output's width and height — see output_width / output_height.
+            cropping / target_size / target_rect always refer to the frame
+            as stored, before rotation.
+
+    A stream that changes resolution, chroma format or bit depth part-way
+    (concatenated recordings, adaptive streams) is followed: the NVDEC
+    decoder is recreated at the switch and the frames that come after have
+    the new size (target_size etc. are re-evaluated for it).
     """
 
     def __init__(
@@ -203,6 +214,7 @@ class Decoder(BaseDecoder):
         target_rect=None,
         device=None,
         allow_high=False,
+        autorotate=False,
     ):
         self.track = track
         self._slot_locks = None  # initialized in decide(), after we know num_pictures
@@ -221,6 +233,7 @@ class Decoder(BaseDecoder):
         # therefore taken from the packet in flight (see post_decode).
         self._pts_from_packet = track.codec_id in (AVCodecID.VP8, AVCodecID.VP9)
         self._cur_pts = None  # pts of the packet currently inside send()
+        self._last_key = None  # (pts, dts) of the newest keyframe packet fed; a new tuple each time
 
         # Everything that may need to probe the stream is resolved HERE, on the
         # caller's thread and before any packet is read: colour tags (MP4
@@ -228,8 +241,20 @@ class Decoder(BaseDecoder):
         # frame size. Doing it lazily from a decode callback would race the
         # producer thread, and doing it after the BSF copied codecpar would
         # leave the BSF without the probed extradata.
-        self._color_space = track.color_space(AVColorSpace.BT470BG)
+        self._color_space = track.guessed_color_space()
         self._color_range = track.color_range(AVColorRange.MPEG)
+
+        # Display rotation, applied to the output only on request: a quarter
+        # turn swaps width and height, which callers sizing buffers from the
+        # track's dimensions must opt into.
+        self._rot_k = 0
+        if autorotate:
+            quarter_turns = round(track.rotation / 90)
+            if abs(track.rotation - 90 * quarter_turns) < 0.5:
+                self._rot_k = quarter_turns % 4
+            else:
+                log.warning(f"display rotation of {track.rotation} degrees is not a "
+                            f"multiple of 90; frames are left as stored")
         extradata = track.extradata
         coded_width, coded_height = track.width, track.height
 
@@ -291,6 +316,34 @@ class Decoder(BaseDecoder):
     def duration(self):
         """Track duration as a timedelta, or None if the container doesn't say."""
         return self.track.duration
+
+    @property
+    def output_width(self):
+        """Width of the frames frames()/screenshot() yield: target_width,
+        or target_height if autorotate turns them by a quarter."""
+        return self.target_height if self._rot_k % 2 else self.target_width
+
+    @property
+    def output_height(self):
+        return self.target_width if self._rot_k % 2 else self.target_height
+
+    def before_reconfigure(self):
+        """The NVDEC decoder is about to be replaced (mid-stream format
+        change). Runs on the decoding thread, inside the sequence callback."""
+        # Candidates remembered but not yet converted: convert them now.
+        for hook in list(self._reclaim_hooks.values()):
+            hook()
+        self._reclaim_hooks.clear()
+        # Pictures queued for the consumer own their slot until it has mapped
+        # them, and a mapped surface holds the semaphore until it is unmapped:
+        # taking every lock waits for all of that. They are never released —
+        # decide() creates a fresh set for the new decoder. (Cancelling the
+        # operation drains the queue, which also unblocks this.)
+        for lock in self._slot_locks:
+            lock.acquire()
+        self._surface_sem.acquire()
+        self._slots.clear()
+        self._recent.clear()
 
     @property
     def width(self):
@@ -446,8 +499,31 @@ class Decoder(BaseDecoder):
         `kts` by up to `codecpar.video_delay` frames (B-frame reorder).
         """
         self.track.fc.seek_file(self.track.stream, kts, min_ts=kts, max_ts=kts)
+        self._flush_after_seek()
+
+    def _flush_after_seek(self):
+        """The demuxer was repositioned: drop what NVDEC still holds."""
         self.with_callbacks(lambda: self.send(None), post_decode=lambda pic: None)
         self._recent.clear()
+
+    def _rewind(self):
+        """Position the demuxer on the first packet; flush NVDEC, reset state."""
+        fc, stream = self.track.fc, self.track.stream
+        try:
+            if not self.track.timestamped:
+                raise AVException(0)
+            # The keyframe-checked seek: a plain timestamp seek on an
+            # index-less container (MPEG-TS) lands on the first packet whose
+            # dts is at or before the first PTS — i.e. past the first keyframe.
+            # Where no keyframe can be found that way it raises, and the
+            # byte-level rewind below takes over.
+            self._native_seek_to_keyframe(self.track._start_time)
+        except AVException:
+            try:
+                fc.seek_start()
+            except AVException:
+                pass    # unseekable input: carry on from wherever it is
+        self._flush_after_seek()
 
     def _seek_before_pts(self, target_pts):
         """Seek so the next packet is the keyframe with pts <= target_pts, using the
@@ -478,50 +554,93 @@ class Decoder(BaseDecoder):
                 kts = self._keyframe_after(0)
             if kts is not None:
                 self.track.fc.seek_file(self.track.stream, kts, min_ts=kts, max_ts=kts)
-        self.with_callbacks(lambda: self.send(None), post_decode=lambda pic: None)
-        self._recent.clear()
+        self._flush_after_seek()
 
-    def _native_seek_to_keyframe(self, target_pts, max_tries=16):
-        """avformat_seek_file(max_ts=target) positions on the last packet with
-        dts <= target. Indexed containers (MP4 / MKV) snap that to a keyframe.
-        Index-less ones (MPEG-TS / M2TS) use the generic dts bisection — which
-        is NOT keyframe-aware ("FIXME keyframe?" in mpegts.c) — and land
-        mid-GOP; NVDEC then discards everything up to the NEXT IDR, so the
-        frame we hand back is up to a GOP late. (ffmpeg's CLI papers over this
-        with a fixed 3/23 s dts heuristic.)
+    def _native_seek_to_keyframe(self, target_pts, max_windows=24):
+        """Position the demuxer on the last keyframe that is displayed at or
+        before target_pts. Raises AVException if the container cannot seek at
+        all (the caller falls back to the in-memory index).
 
-        Peek at the landing packet; if it isn't a keyframe — OR it is one but
-        its PTS is past the target (dts-space seek with B-frames: a keyframe's
-        dts precedes its pts by video_delay frames, so for a target inside
-        that window the seek picks a keyframe whose first displayed frame is
-        already too late; the on-screen frame belongs to the previous GOP) —
-        back off by a growing number of frame-durations and retry. Landing on
-        an earlier keyframe than strictly needed only costs decode-forward
-        time, so overshooting backwards is safe. The peek consumes a packet,
-        so the final seek re-runs to restore the position. Raises AVException
-        if the container can't seek at all (caller falls back to the
-        in-memory index).
+        avformat_seek_file(max_ts=target) positions on the last packet with
+        dts <= target. Indexed containers (MP4 / MKV) snap that to a keyframe,
+        and the landing packet is simply confirmed. Index-less ones (MPEG-TS /
+        M2TS / MPEG-PS) bisect on dts with no notion of keyframes ("FIXME
+        keyframe?" in mpegts.c) and land mid-GOP — NVDEC would then discard
+        everything up to the NEXT keyframe and the frame handed back would be
+        up to a GOP late. (ffmpeg's CLI papers over this with a fixed 3/23 s
+        dts heuristic.) The landing packet can also BE a keyframe and still be
+        wrong: with B-frames a keyframe's dts precedes its pts, so for a
+        target inside that window the frame on screen belongs to the GOP
+        before.
+
+        In both cases the right keyframe lies earlier in the file, at an
+        unknown distance. It is found by reading — not decoding — backwards in
+        growing windows: seek a little earlier, scan the packets up to where
+        the previous window began, and remember the last qualifying keyframe
+        seen. One landing exactly on that keyframe's dts finishes the job.
+        (Hoping to land on a keyframe by stepping back blindly, as this used
+        to, almost never works and degenerated into decoding from the start
+        of the file on every seek.)
         """
         fc, stream = self.track.fc, self.track.stream
         tb = self.track._time_base
-        afr = stream.avg_frame_rate
-        fps = Fraction(afr.num, afr.den) if afr.num > 0 and afr.den > 0 else Fraction(25)
-        step = max(1, int(1 / (fps * tb)))          # one frame, in pts units
-        ts = target_pts
-        for _ in range(max_tries):
-            fc.seek_file(stream, ts, min_ts=-(2**63), max_ts=ts)
-            first = next(fc.read_packets(stream), None)
-            if first is None:
-                break                                # EOF — nothing to fix
-            pts_ok = first.av.pts == AV_NOPTS_VALUE or first.av.pts <= target_pts
-            if first.av.flags & AV_PKT_FLAG_KEY and pts_ok:
-                break                                # keyframe that displays at/before target
-            landed = first.av.dts if first.av.dts != AV_NOPTS_VALUE else first.av.pts
-            if landed == AV_NOPTS_VALUE:
-                break                                # can't reason about position
-            ts = min(ts, landed) - step
-            step *= 2
-        fc.seek_file(stream, ts, min_ts=-(2**63), max_ts=ts)
+        lowest = -(2**63)
+
+        def qualifies(pkt):
+            pts, dts = pkt.av.pts, pkt.av.dts
+            if pts != AV_NOPTS_VALUE and dts != AV_NOPTS_VALUE and pts != dts:
+                self._container_has_pts = True
+            if not pkt.av.flags & AV_PKT_FLAG_KEY:
+                return False
+            if pts != AV_NOPTS_VALUE:
+                return pts <= target_pts
+            # An unstamped keyframe. In a container that has no presentation
+            # times at all (AVI) that is every keyframe: fine. In one that
+            # does (MPEG-PS stamps only some frames) decoding should not START
+            # there — after a seek the parser has no neighbouring timestamps
+            # to date it from. Start at the stamped keyframe before it.
+            return not self._container_has_pts
+
+        fc.seek_file(stream, target_pts, min_ts=lowest, max_ts=target_pts)
+        first = next(fc.read_packets(stream), None)
+        if first is None or qualifies(first) or first.av.dts == AV_NOPTS_VALUE:
+            # A good keyframe, EOF, or nothing to reason with: the peek
+            # consumed a packet, so seek once more to restore the position.
+            fc.seek_file(stream, target_pts, min_ts=lowest, max_ts=target_pts)
+            return
+
+        scanned_from = first.av.dts          # packets from here on are known not to qualify
+        window = max(1, int(Fraction(1, 2) / tb))     # start with half a second
+        best = None
+        for _ in range(max_windows):
+            at_start = False
+            try:
+                fc.seek_file(stream, scanned_from - window, min_ts=lowest, max_ts=scanned_from - window)
+            except AVException:
+                fc.seek_start()              # the window reaches past the first packet
+                at_start = True
+            window_start = None
+            for pkt in fc.read_packets(stream):
+                dts = pkt.av.dts
+                if dts == AV_NOPTS_VALUE:
+                    continue
+                if window_start is None:
+                    window_start = dts
+                if dts >= scanned_from:
+                    break
+                if qualifies(pkt):
+                    best = dts               # keep the LAST one in the window
+            if best is not None or at_start or window_start is None or window_start >= scanned_from:
+                break
+            scanned_from = window_start
+            window *= 2
+
+        if best is not None:
+            fc.seek_file(stream, best, min_ts=lowest, max_ts=best)
+        else:
+            # No keyframe at or before the target: start from the beginning
+            # and let the decoder pick up at the first one it finds.
+            fc.seek_start()
 
     def _map_and_convert(self, pic, dtype, pixel_format='rgb'):
         """Map a Picture (or OwnedPicture) to a tensor. Frees pic and surface.
@@ -549,6 +668,11 @@ class Decoder(BaseDecoder):
                 frame = to_yuv420p(surface)
             else:
                 frame = convert(surface, self._color_space, self._color_range, dtype)
+            if self._rot_k:
+                if pixel_format == 'yuv420p':
+                    frame = rotate_yuv420p(frame, surface.width, surface.height, self._rot_k)
+                else:
+                    frame = torch.rot90(frame, self._rot_k, dims=(1, 2))
             return (t, frame)
         except Exception as e:
             return (t, e)
@@ -638,6 +762,8 @@ class Decoder(BaseDecoder):
                 raise ShutDown
             if pkt.av.size <= 0 or not pkt.av.data:
                 continue    # side-data-only packet: nothing to decode
+            if pkt.av.flags & AV_PKT_FLAG_KEY:
+                self._last_key = (pkt.av.pts, pkt.av.dts)
             self._cur_pts = self._packet_pts(pkt)
             try:
                 self.with_callbacks(
@@ -679,6 +805,7 @@ class Decoder(BaseDecoder):
             return pts
         if dts == AV_NOPTS_VALUE:
             return None
+
         if self._container_has_pts and self._clock_rate:
             return None
         return dts
@@ -718,7 +845,7 @@ class Decoder(BaseDecoder):
         - Success: queue the newest frame with pts <= target — as an
           OwnedPicture if its slot is still intact, or as a _Converted result
           if the producer had to convert it before NVDEC reused the slot.
-          Returns None.
+          Returns that frame's pts.
         - Skip (the stream jumps past target with no frame at or before it in
           this decode run): raises NoFrameError. Nothing queued.
         - EOF: raises EOFError. Nothing queued.
@@ -730,35 +857,41 @@ class Decoder(BaseDecoder):
             if best is None:
                 raise NoFrameError(f"frame at {target_pts} is no longer available")
             self._put_owned(pic_q, best, None)
-            return
+            return best.pts
 
         # outcome: None=not done; True=frame queued; pts int=skip at that pts.
         outcome = [None]
+        queued_pts = [None]
+        held_pts = [None]
         held = _Held(self, lambda pic: self._map_and_convert(pic, dtype))
         # The last frame of the previous run is the candidate until a newer
         # one at or before target shows up.
         if self._recent and self._is_valid(self._recent[-1]):
             held.set(self._recent[-1])
+            held_pts[0] = self._recent[-1].pts
 
         def _queue_held():
             pic = held.take_picture()
             if pic is not None:
                 self._put_owned(pic_q, pic, None)
-                return True
-            result = held.take()
-            if result is not None:
+            else:
+                result = held.take()
+                if result is None:
+                    return False
                 pic_q.put((_Converted(result), None))
-                return True
-            return False
+            queued_pts[0] = held_pts[0]
+            return True
 
         def _post(pic):
             if outcome[0] is not None or pic is None:
                 return
             if pic.pts < target_pts:
                 held.set(pic)
+                held_pts[0] = pic.pts
             elif pic.pts == target_pts:
                 held.clear()
                 self._put_owned(pic_q, pic, None)
+                queued_pts[0] = pic.pts
                 outcome[0] = True
             else:
                 outcome[0] = True if _queue_held() else pic.pts
@@ -768,7 +901,7 @@ class Decoder(BaseDecoder):
         finally:
             held.clear()
         if outcome[0] is True:
-            return
+            return queued_pts[0]
         if outcome[0] is not None:
             raise NoFrameError(
                 f"gap: target {target_pts}, first decoded pts {outcome[0]}"
@@ -808,26 +941,75 @@ class Decoder(BaseDecoder):
             return None
         return entry.timestamp
 
+    # Containers whose demuxer keeps a genuine keyframe index. The others
+    # (MPEG-TS, MPEG-PS, ...) seek by bisecting timestamps and record EVERY
+    # packet they touch as a "keyframe" index entry, so their index cannot be
+    # used to plan where to seek.
+    _INDEXED_CONTAINERS = ("mp4", "matroska", "avi")
+
     def _screenshots_decode(self, max_interval, start_kts, pic_q, dtype):
-        """Decode loop for screenshots.
+        """Decode loop for screenshots: sample a frame at least every
+        max_interval, seeking between keyframes where that saves decoding."""
+        tb = self.track._time_base
+        max_gap = max(1, int(Fraction(max_interval // timedelta(microseconds=1), 1_000_000) / tb))
 
-        Loop: get next frame → put on queue → should_seek to decide whether
-        to seek to next keyframe or decode forward through fill points.
-        """
-        max_gap = int(max_interval.total_seconds() / float(self.track._time_base))
+        # Start from the first frame (unless told where to start), whatever
+        # ran on this decoder before. Seeking also makes the demuxer load its
+        # full index (e.g. lazy MKV Cues), which the indexed walk relies on:
+        # probing alone seeds only a few entries near t0.
+        if start_kts is None:
+            self._rewind()
 
-        # Force the demuxer to load its full index (e.g. lazy MKV Cues) before the
-        # keyframe walk below relies on _keyframe_before/_keyframe_after. The old
-        # `if self._keyframe_after(0) is None` guard skipped this whenever probing had
-        # seeded a few near-t0 index_entries — leaving the walk on a STALE partial index
-        # (far keyframes missing). Seeking unconditionally triggers matroska_parse_cues
-        # (full index); it's an O(1) seek and the loop's first _seek_to_keyframe
-        # repositions. Index-less containers that can't seek here just proceed.
-        try:
-            self.track.fc.seek_file(self.track.stream, -(2**63), min_ts=-(2**63), max_ts=-(2**63))
-        except AVException:
-            pass
+        if not self.track.timestamped:
+            # Raw elementary stream: every seek is a rewind, so just walk it.
+            first = self._screenshot_keyframe(pic_q, start_kts)
+            if first is not None:
+                self._screenshots_walk(first, first, max_gap, pic_q, dtype)
+        elif any(name in self.track.fc.format_name for name in self._INDEXED_CONTAINERS):
+            self._screenshots_indexed(max_gap, start_kts, pic_q, dtype)
+        else:
+            self._screenshots_seeking(max_gap, start_kts, pic_q, dtype)
 
+    def _key_dts(self, fallback):
+        """Decode timestamp of the keyframe packet that started the current
+        run — what _seek_to_keyframe wants — or `fallback` if it has none."""
+        if self._last_key is not None and self._last_key[1] != AV_NOPTS_VALUE:
+            return self._last_key[1]
+        return fallback
+
+    def _screenshots_walk(self, current_pts, emitted_pts, max_gap, pic_q, dtype, until_new_key=False):
+        """Sample every max_gap by decoding straight on from the current
+        position, to the end of the stream — or, with until_new_key, until
+        the stream moves into another GOP.
+
+        Returns the pts to continue from (None when the stream ended). On EOF
+        the last frame is queued as the final sample if it is new."""
+        gop_key = self._last_key
+        while True:
+            current_pts += max_gap
+            try:
+                emitted_pts = self._decode_forward_to(current_pts, pic_q, dtype)
+            except ShutDown:
+                raise
+            except EOFError:
+                best = self._recent[-1] if self._recent else None
+                if best is not None and self._is_valid(best) and best.pts > emitted_pts:
+                    self._put_owned(pic_q, best, None)
+                return None
+            except NoFrameError as e:
+                # a hole in the stream at this point: report it, keep sampling
+                pic_q.put(((current_pts, e), None))
+            except Exception as e:
+                pic_q.put(((current_pts, e), None))
+                return None
+            if until_new_key and self._last_key is not gop_key:
+                return current_pts
+
+    def _screenshots_indexed(self, max_gap, start_kts, pic_q, dtype):
+        """Plan from the container's keyframe index: jump keyframe to keyframe
+        while they are at most max_gap apart, and fill longer GOPs evenly by
+        decoding forward. All planning is in DECODE time (kts); a keyframe's
+        frame is displayed a constant reorder delay later."""
         kts = start_kts
 
         while True:
@@ -835,10 +1017,11 @@ class Decoder(BaseDecoder):
             if current_pts is None:
                 # the keyframe failed (kts is never None here — first frame raises directly)
                 current_pts = kts
-            else:
-                if kts is None:
-                    # use the pts as kts so we can continue
-                    kts = current_pts
+            elif kts is None:
+                # First frame of the file: continue from its keyframe's DTS.
+                # (Its PTS is later by the reorder delay; planning from that
+                # stretched the first interval past max_gap.)
+                kts = self._key_dts(current_pts)
 
             next_kf = self._keyframe_before(kts + max_gap)
             if next_kf is not None and next_kf > kts + max_gap // 2:
@@ -850,42 +1033,58 @@ class Decoder(BaseDecoder):
                 # Contradicts _keyframe_before returning None — index was built by seeking.
                 # Treat as no keyframe.
                 far_kf = None
-            if far_kf is not None:
-                assert far_kf > kts, f"far_kf={far_kf} <= kts={kts}"
-                gap = far_kf - kts
-                n = (gap // max_gap) + 1
-                for j in range(1, n):
-                    target = current_pts + gap * j // n
-                    try:
-                        self._decode_forward_to(target, pic_q, dtype)
-                    except ShutDown:
-                        raise
-                    except Exception as e:
-                        # EOF or skip mid-gap → record frame-level error.
-                        # No useful "last frame" substitute here because
-                        # these are intermediate gap-fill samples.
-                        pic_q.put(((target, e), None))
-                        break
-                kts = far_kf
-            else:
-                while True:
-                    current_pts += max_gap
-                    try:
-                        self._decode_forward_to(current_pts, pic_q, dtype)
-                    except ShutDown:
-                        raise
-                    except EOFError:
-                        # End of file reached during final tail sampling.
-                        # Emit the last recent frame as a best-effort last
-                        # sample and stop.
-                        best = next((p for p in reversed(self._recent) if self._is_valid(p)), None)
-                        if best is not None:
-                            self._put_owned(pic_q, best, None)
-                        break
-                    except Exception as e:
-                        pic_q.put(((current_pts, e), None))
-                        break
-                break
+            if far_kf is None:
+                self._screenshots_walk(current_pts, current_pts, max_gap, pic_q, dtype)
+                return
+
+            gap = far_kf - kts
+            n = (gap // max_gap) + 1
+            for j in range(1, n):
+                target = current_pts + gap * j // n
+                try:
+                    self._decode_forward_to(target, pic_q, dtype)
+                except ShutDown:
+                    raise
+                except Exception as e:
+                    # EOF or skip mid-gap → record frame-level error.
+                    # No useful "last frame" substitute here because
+                    # these are intermediate gap-fill samples.
+                    pic_q.put(((target, e), None))
+                    break
+            kts = far_kf
+
+    def _screenshots_seeking(self, max_gap, start_kts, pic_q, dtype):
+        """Index-free sampling for containers without a trustworthy keyframe
+        index. For each next sample time, seek to the keyframe at or before
+        it (the keyframe-checked native seek). If that keyframe is a real step
+        forward it IS the sample — one seek, one decoded frame. If not, the
+        GOP here is longer than the interval: decode on from it, sampling
+        every max_gap, until the stream reaches the next GOP; then try
+        jumping again."""
+        last = self._screenshot_keyframe(pic_q, start_kts)
+        if last is None:
+            last = start_kts
+        while True:
+            target = last + max_gap
+            self._seek_before_pts(target)
+            got = [None]
+
+            def _post(pic):
+                if got[0] is None and pic is not None:
+                    got[0] = pic
+            self._pump(lambda: got[0] is not None, _post, pic_q)
+            key = got[0]
+            if key is None:
+                return                      # nothing decodable from here on
+            if key.pts > last + max_gap // 2:
+                self._put_owned(pic_q, key, self._key_dts(key.pts))
+                last = key.pts
+                continue
+            # key is the frame the walk starts from; nothing newer than `last`
+            # has been sampled yet.
+            last = self._screenshots_walk(last, last, max_gap, pic_q, dtype, until_new_key=True)
+            if last is None:
+                return
 
     def _screenshots_thread(self, max_interval, start_kts, pic_q, dtype):
         try:
@@ -898,6 +1097,9 @@ class Decoder(BaseDecoder):
 
     def screenshots(self, dtype: torch.dtype, max_interval: timedelta, start_kts=None):
         """Take screenshots throughout the video with interval <= max_interval.
+
+        Always covers the video from its first frame (or from `start_kts`, a
+        keyframe decode timestamp), regardless of what the decoder did before.
 
         Spawns a worker thread. Consumer (main thread) maps+frees pics,
         releasing picture slots for the decoder.

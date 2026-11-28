@@ -36,6 +36,13 @@ Exceptions:
     NoFrameError: Raised when frame extraction fails.
 """
 
+import logging
+
+# Library convention: stay silent unless the application configures logging.
+# This also covers "nvidia_codec.ffmpeg", which carries FFmpeg's own messages.
+logging.getLogger(__name__).addHandler(logging.NullHandler())
+
+
 class CodecNotSupportedError(Exception):
     """Raised when the codec is not supported by the GPU's NVDEC."""
     pass

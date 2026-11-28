@@ -103,6 +103,18 @@ def to_yuv420p(surface : Surface):
     return torch.cat([Y.reshape(-1), U.reshape(-1), V.reshape(-1)])
 
 
+def rotate_yuv420p(flat, width, height, quarter_turns):
+    """Rotate a planar I420 buffer from to_yuv420p() counter-clockwise by
+    quarter_turns * 90 degrees. `width` / `height` describe the input; an odd
+    number of turns yields a height x width picture."""
+    cw, ch = (width + 1) // 2, (height + 1) // 2
+    y_end, u_end = width * height, width * height + cw * ch
+    planes = (flat[:y_end].view(height, width),
+              flat[y_end:u_end].view(ch, cw),
+              flat[u_end:].view(ch, cw))
+    return torch.cat([torch.rot90(p, quarter_turns, dims=(0, 1)).reshape(-1) for p in planes])
+
+
 def convert(surface : Surface,
         source_space : AVColorSpace,
         source_range : AVColorRange,

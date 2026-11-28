@@ -51,6 +51,15 @@ class FormatContext:
         if lib is not None and hasattr(self, "av"):   # lib is None once the module is torn down at exit
             lib.avformat_close_input(byref(pointer(self.av)))
 
+    @property
+    def format_name(self):
+        """The demuxer's name list as FFmpeg reports it, e.g. 'mov,mp4,m4a,3gp,3g2,mj2',
+        'matroska,webm', 'mpegts'."""
+        if not self.av.iformat:
+            return ""
+        name = cast(self.av.iformat, POINTER(c_char_p))[0]    # AVInputFormat.name is its first member
+        return name.decode("utf-8") if name else ""
+
     def read_packet(self, pkt: Packet):
         with self._lock:
             check(lib.av_read_frame(byref(self.av), byref(pkt.av)))

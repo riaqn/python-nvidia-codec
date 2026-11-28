@@ -106,14 +106,27 @@ frame sizes are supported.
 
 `frames()` / `screenshot()` return RGB converted with the stream's own YCbCr
 matrix and range tags (BT.601, BT.709, BT.2020 NCL, SMPTE 240M, FCC; limited
-or full range). Untagged streams are treated as BT.601 limited range. Only
-the matrix and range are applied: HDR material is **not** tone-mapped, it
-comes out PQ/HLG encoded. Nominal white maps to exactly 255 (or 1.0 for
+or full range). Untagged streams are treated as limited range, with the
+matrix chosen by frame size as players do: BT.709 for HD (at least 1280 wide
+or more than 576 tall), BT.601 below that. Only the matrix and range are
+applied: HDR material is **not** tone-mapped, it comes out PQ/HLG encoded. Nominal white maps to exactly 255 (or 1.0 for
 float dtypes). `frames(pixel_format='yuv420p')` skips color math entirely and
 returns the planar YUV samples.
 
-`VideoTrack.rotation` reports the container's display rotation (phone footage
-is often stored sideways); decoded frames are not rotated for you.
+### Rotation
+
+Phone footage is often stored sideways with a display rotation in the
+container. `VideoTrack.rotation` reports it, and `autorotate=True` applies it:
+
+```python
+with Player('/path/to/phone.mp4', autorotate=True) as player:
+    # frames are upright: player.output_width x player.output_height
+    for pts, frame in player.frames(torch.uint8):
+        ...
+```
+
+It is off by default because a quarter turn swaps width and height relative
+to the track's stored size.
 
 ## Why another Python library for NVIDIA Codec?
 
@@ -135,19 +148,29 @@ is often stored sideways); decoded frames are not rotated for you.
   another one, or calling `free()` / leaving the `with` block, cancels the
   one in progress: its generator simply ends. Use separate instances (from
   any threads) for concurrent decodes of the same or different files.
-- **No mid-stream resolution or codec changes.** The NVDEC decoder is created
-  from the first sequence header; a later sequence with a different coded
-  size, chroma format or bit depth raises `decoder already initialized with
-  different format`. Split such files per segment.
+- **Mid-stream format changes change the frame size.** When a stream
+  switches resolution, chroma format or bit depth, the decoder is recreated
+  and later frames have the new size, so tensors from one `frames()` pass may
+  differ in shape. Pass a fixed `target_size` if you need them uniform. A
+  change of codec is not supported.
+- **Damaged packets are dropped**, not fatal: decoding continues at the next
+  decodable frame.
 - **Timestamp-less elementary streams** (e.g. raw Annex-B `.h264`/`.hevc`)
   carry no pts. Timestamps are synthesized by counting frames at the
   bitstream's frame rate from 0, the duration is unknown, and every seek
   decodes from the start of the file. Mux into a container for anything long.
 - **AVI and other DTS-only containers** have no presentation timestamps;
-  frames come out evenly spaced but may be labelled one reorder delay early.
-- **FFmpeg logging is silenced process-wide** on import (the demuxers are
-  noisy on stderr for perfectly good files). Use
-  `nvidia_codec.ffmpeg.libavutil.set_log_level(AV_LOG_WARNING)` to get it back.
+  frames come out evenly spaced but may be labelled one reorder delay early,
+  and with B-frames the frames right around a keyframe can come out damaged
+  after a seek.
+- **MPEG-PS / VOB** stamps only some frames. Sequential decoding is exact;
+  after a seek, frames near an unstamped keyframe can be labelled a few
+  frames off. MP4, MKV/WebM and MPEG-TS are frame-exact.
+- **FFmpeg's log is redirected process-wide** on import. Instead of going to
+  stderr, FFmpeg's warnings and errors become records of the Python logger
+  `nvidia_codec.ffmpeg`. As with any library logger nothing is printed unless
+  your application configures `logging`; adjust or silence it there, or with
+  `nvidia_codec.ffmpeg.libavutil.set_log_level()`.
 - **Embedded cover art** (`attached_pic` streams) is skipped by `Player`
   and reported by `VideoTrack.attached_pic` from `parse()`.
 

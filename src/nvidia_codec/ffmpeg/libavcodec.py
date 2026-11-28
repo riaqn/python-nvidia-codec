@@ -54,9 +54,24 @@ class BSFContext:
     def flush(self):
         lib.av_bsf_flush(byref(self.av))
 
+    # A damaged packet (e.g. a corrupt NAL length in MP4) makes the filter
+    # return an error for that packet only. It is dropped and filtering goes
+    # on — the decoder conceals the gap — unless this many fail in a row, in
+    # which case the stream is not usable and the error is raised.
+    MAX_CONSECUTIVE_ERRORS = 64
+
     def filter(self, packets, flush = True, reuse = False):
         if flush:
             self.flush()
+
+        errors = 0
+
+        def failed(e):
+            nonlocal errors
+            errors += 1
+            if errors > self.MAX_CONSECUTIVE_ERRORS:
+                raise e
+            log.warning(f'dropping a packet the bitstream filter rejected: {e}')
 
         pkt_out = Packet()
         while True:
@@ -73,7 +88,9 @@ class BSFContext:
                         # need input, break
                         break
                     else:
-                        raise
+                        failed(e)
+                        break
+                errors = 0
                 yield pkt_out 
                 if reuse:
                     pkt_out.unref()
@@ -86,7 +103,12 @@ class BSFContext:
                 pkt = None
             # we must faithfully filter the stream
             # including End-of-stream
-            self.send_packet(pkt)
+            try:
+                self.send_packet(pkt)
+            except AVException as e:
+                if pkt is None:
+                    raise
+                failed(e)
 
     # None means EOF
     def send_packet(self, pkt : Packet = None):

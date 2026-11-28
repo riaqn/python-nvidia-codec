@@ -369,6 +369,184 @@ def test_raw_elementary_stream_gets_timestamps_and_seeks(media):
         assert abs(t.total_seconds() - 0.48) < 1e-6
 
 
+# ---- stream changes, damage, rotation, logging ----------------------------
+
+def test_resolution_change_mid_stream(media, tmp_path):
+    """Used to raise 'decoder already initialized with different format'."""
+    small = _h264(media)
+    big = media("big.mp4", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "25",
+                src="testsrc2=size=640x360:rate=25:duration=2", needs="libx264")
+    listing = tmp_path / "list.txt"
+    listing.write_text(f"file '{small}'\nfile '{big}'\nfile '{small}'\n")
+    clip = media("switch.mkv", "-c", "copy", inputs=["-f", "concat", "-safe", "0", "-i", str(listing)])
+    with Player(clip) as p:
+        shapes = [tuple(f.shape) for _, f in p.frames(torch.uint8, queue_size=2)]
+        assert shapes == [(3, 240, 320)] * 75 + [(3, 360, 640)] * 50 + [(3, 240, 320)] * 75
+        for target, shape in ((4.0, (3, 360, 640)), (1.0, (3, 240, 320)), (6.0, (3, 240, 320))):
+            t, frame = p.screenshot(timedelta(seconds=target), torch.uint8, accurate=True)
+            assert abs(t.total_seconds() - target) < 1e-3 and tuple(frame.shape) == shape
+        sampled = {tuple(f.shape) for _, f, _ in p.screenshots(torch.uint8, timedelta(seconds=0.5))}
+        assert sampled == {(3, 240, 320), (3, 360, 640)}
+    with Player(clip, target_size=lambda h, w: (120, 160)) as p:       # a fixed size stays fixed
+        assert {tuple(f.shape) for _, f in p.frames(torch.uint8, queue_size=2)} == {(3, 120, 160)}
+
+
+def test_bit_depth_change_mid_stream(media, tmp_path):
+    a = media("d8.ts", "-pix_fmt", "yuv420p", "-c:v", "libx265", "-x265-params", "log-level=none:keyint=25",
+              src="testsrc2=size=640x360:rate=25:duration=2", needs="libx265")
+    b = media("d10.ts", "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-x265-params", "log-level=none:keyint=25",
+              "-output_ts_offset", "2", src="testsrc2=size=320x240:rate=25:duration=2", needs="libx265")
+    joined = tmp_path / "depth.ts"
+    joined.write_bytes(open(a, "rb").read() + open(b, "rb").read())
+    with Player(str(joined), allow_high=True) as p:
+        seen = []
+        for _, f in p.frames(torch.float32, queue_size=1):
+            seen.append((tuple(f.shape), p.surface_format.value))
+    assert seen == [((3, 360, 640), cudaVideoSurfaceFormat.NV12)] * 50 + [((3, 240, 320), cudaVideoSurfaceFormat.P016)] * 50
+
+
+def test_corrupt_packets_are_dropped_not_fatal(media, tmp_path):
+    """One packet the bitstream filter rejected used to abort the whole decode."""
+    data = bytearray(open(_h264(media), "rb").read())
+    for offset in range(len(data) // 4, len(data) * 3 // 4, 3000):
+        data[offset:offset + 400] = os.urandom(400)
+    bad = tmp_path / "corrupt.mp4"
+    bad.write_bytes(data)
+    with Player(str(bad)) as p:
+        frames = list(p.frames(torch.uint8))
+    assert 25 <= len(frames) <= 75
+    assert not any(isinstance(f, Exception) for _, f in frames)
+
+
+@pytest.mark.parametrize("angle", [90, -90, 180])
+def test_autorotate_matches_ffmpeg(media, angle):
+    base = _h264(media)
+    clip = media(f"rot{angle}.mp4", "-c", "copy", inputs=["-display_rotation", str(angle), "-i", base])
+    with Player(clip) as p:                                  # default: frames as stored
+        _, stored = next(iter(p.frames(torch.uint8)))
+        assert stored.shape == (3, H, W) and abs(p.track.rotation) in (90.0, 180.0)
+    with Player(clip, autorotate=True) as p:
+        _, rgb = next(iter(p.frames(torch.uint8)))
+        _, yuv = next(iter(p.frames(torch.uint8, start=timedelta(0), pixel_format="yuv420p")))
+        size = (p.output_width, p.output_height)
+    assert size == ((H, W) if abs(angle) == 90 else (W, H))
+    assert rgb.shape == (3, size[1], size[0])
+    ref = _ffmpeg_raw(clip, "yuv420p")                       # ffmpeg applies the rotation itself
+    assert yuv.shape == ref.shape and bool((yuv.cpu().numpy() == ref).all())
+
+
+def test_untagged_hd_is_converted_as_bt709(media):
+    clip = media("hd.mp4", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "25",
+                 src="testsrc2=size=1280x720:rate=25:duration=1", needs="libx264")
+    with Player(clip) as p:
+        assert p.track.color_space() == AVColorSpace.UNSPECIFIED
+        assert p.track.guessed_color_space() == AVColorSpace.BT709
+        _, u8 = next(iter(p.frames(torch.uint8)))
+    ref709 = np.rint(_exact_rgb(clip, 1280, 720, 0.2126, 0.0722, False) * 255).astype(int)
+    assert np.abs(u8.cpu().numpy().astype(int) - ref709).max() <= 1
+    small = [t for t in parse(_h264(media)) if isinstance(t, VideoTrack)][0]
+    assert small.guessed_color_space() == AVColorSpace.BT470BG
+
+
+def test_ffmpeg_messages_go_to_python_logging(media, tmp_path):
+    truncated = tmp_path / "truncated.mp4"
+    truncated.write_bytes(open(_h264(media), "rb").read()[:20000])
+    script = (
+        "import sys, logging\n"
+        "if sys.argv[2] == 'configured': logging.basicConfig(level=logging.WARNING, format='%(name)s|%(levelname)s|%(message)s')\n"
+        "from nvidia_codec.utils import parse\n"
+        "try: parse(sys.argv[1])\n"
+        "except Exception as e: print('raised', type(e).__name__)\n")
+    def run(mode):
+        return subprocess.run([os.sys.executable, "-c", script, str(truncated), mode],
+                              capture_output=True, text=True, timeout=120)
+    quiet = run("default")
+    assert "raised AVException" in quiet.stdout
+    assert quiet.stderr == ""                                # nothing printed unless logging is set up
+    shown = run("configured")
+    assert "nvidia_codec.ffmpeg|ERROR|" in shown.stderr and "moov atom not found" in shown.stderr
+
+
+# ---- seeking and sampling on index-less containers ------------------------
+
+def _ts_long_gop(media):
+    return media("longgop.ts", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast",
+                 "-g", "100", "-bf", "2", src="testsrc2=size=320x240:rate=25:duration=40", needs="libx264")
+
+
+def test_ts_seek_does_not_decode_from_the_start(media, monkeypatch):
+    """The keyframe search on MPEG-TS stepped back blindly, almost never landed
+    on a keyframe, and fell back to decoding the file from its beginning on
+    every seek: seconds per seek, growing with the position."""
+    sent = [0]
+    real = Decoder.send
+    def counting(self, packet):
+        sent[0] += packet is not None
+        return real(self, packet)
+    monkeypatch.setattr(Decoder, "send", counting)
+    with Player(_ts_long_gop(media)) as p:
+        for target in (35.5, 12.3, 27.9):
+            sent[0] = 0
+            t, _ = p.screenshot(timedelta(seconds=target), torch.uint8, accurate=True)
+            assert abs(t.total_seconds() - int(target * FPS) / FPS) < 1e-3
+            assert sent[0] <= 110, f"{sent[0]} packets decoded to reach {target} s (GOP is 100 frames)"
+
+
+@pytest.mark.parametrize("container,codec_args", [
+    ("mp4", ("-c:v", "libx264", "-g", "25", "-bf", "3")),
+    ("mkv", ("-c:v", "libx264", "-g", "25", "-bf", "3")),
+    ("ts", ("-c:v", "libx264", "-g", "25", "-bf", "3")),
+    ("ts", ("-c:v", "libx264", "-g", "25", "-bf", "3", "-x264-params", "open-gop=1")),
+    ("ts", ("-c:v", "mpeg2video", "-g", "12", "-bf", "2")),
+    ("mkv", ("-c:v", "mpeg2video", "-g", "12", "-bf", "2")),
+])
+def test_every_frame_is_reachable_and_genuine_after_a_seek(media, container, codec_args):
+    """For each frame: a fast screenshot, an accurate one and frames(start=)
+    must return a real picture (identical to the one a sequential decode
+    produces for that timestamp), and the accurate ones exactly that frame."""
+    name = f"seek{abs(hash(codec_args)) % 10000}.{container}"
+    clip = media(name, "-pix_fmt", "yuv420p", *codec_args,
+                 needs=codec_args[1] if codec_args[1].startswith("lib") else None)
+    with Player(clip) as p:
+        full = {pts: frame for pts, frame in p.frames(torch.uint8)}
+        assert len(full) == 75
+        for pts, expected in full.items():
+            target = p.track.pts2time(pts) + timedelta(milliseconds=10)
+            t, fast = p.screenshot(target, torch.uint8)
+            assert bool((fast == full[p.track.time2pts(t)]).all()), f"fast screenshot near {target}"
+            t, exact = p.screenshot(target, torch.uint8, accurate=True)
+            assert p.track.time2pts(t) == pts and bool((exact == expected).all())
+            first_pts, first = next(iter(p.frames(torch.uint8, start=target)))
+            assert first_pts == pts and bool((first == expected).all())
+
+
+@pytest.mark.parametrize("container", ["mp4", "mkv", "ts"])
+@pytest.mark.parametrize("interval", [1.0, 5.0])
+def test_screenshots_cover_the_whole_video_at_the_interval(media, container, interval):
+    """On MPEG-TS the demuxer's 'keyframe index' lists every packet its seeks
+    touched; planning from it gave irregular samples, gaps over the interval,
+    spurious errors, and results that depended on what had run before. And
+    without start_kts sampling must begin at the first frame, not wherever a
+    previous call left the demuxer."""
+    base = _ts_long_gop(media)
+    clip = base if container == "ts" else media(f"longgop.{container}", "-c", "copy", inputs=["-i", base])
+
+    def sample(p):
+        out = list(p.screenshots(torch.uint8, timedelta(seconds=interval)))
+        assert not any(isinstance(f, Exception) for _, f, _ in out)
+        return [round(t.total_seconds(), 2) for t, _, _ in out]
+
+    with Player(clip) as p:
+        times = sample(p)
+        assert times[0] == 0.0 and times[-1] >= 40 - interval - 0.05
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        assert min(gaps) > 0 and max(gaps) <= interval + 1e-6
+        p.screenshot(timedelta(seconds=17), torch.uint8, accurate=True)
+        assert sample(p) == times                       # independent of earlier operations
+        next(iter(p.frames(torch.uint8, start=timedelta(seconds=30))))
+        assert sample(p) == times
+
+
 # ---- API -------------------------------------------------------------------
 
 def test_argument_validation_is_eager(media):
