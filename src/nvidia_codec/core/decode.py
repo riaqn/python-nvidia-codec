@@ -2,7 +2,7 @@
 
 This module provides the core decoding interface. It does NOT manage
 threading or slot ownership; that is the caller's responsibility
-(see nvidia_codec.utils.player for the higher-level interface).
+(see nvidia_codec.utils.decode.Decoder for the higher-level interface).
 
 Callbacks:
     pre_decode(pic_idx): Called before cuvidDecodePicture. The caller
@@ -13,9 +13,7 @@ Callbacks:
 
 from . import cuda
 from .nvcuvid import *
-from .common import *
 from .. import CodecNotSupportedError
-import numpy as np
 from ctypes import *
 import weakref
 
@@ -23,13 +21,19 @@ import logging
 
 log = logging.getLogger(__name__)
 
-nvcuvid = cdll.LoadLibrary("libnvcuvid.so")
+nvcuvid = cuda.load_library("libnvcuvid.so.1", "libnvcuvid.so")
 
 
 class Surface:
     """Post-processed decoded frame accessible as a CUDA array.
 
-    Do not instantiate directly; use Picture.map() instead.
+    Do not instantiate directly; use BaseDecoder.map(pic) instead.
+
+    `width` / `height` are the true frame size. The mapped buffer itself is
+    always even-sized (NVDEC cannot fill odd rectangles; see
+    BaseDecoder.handleVideoSequence), so `__cuda_array_interface__` exposes
+    the ALIGNED buffer — `aligned_height` x `aligned_width` — and consumers
+    crop to height x width.
     """
 
     def __init__(self, decoder, index, params, stream, pts):
@@ -71,6 +75,14 @@ class Surface:
     def size(self):
         return {"width": self.width, "height": self.height}
 
+    @property
+    def aligned_height(self):
+        return self.decoder.surface_height
+
+    @property
+    def aligned_width(self):
+        return self.decoder.surface_width
+
     def free(self):
         if self.c_devptr and self.decoder.cuvid_decoder:
             with cuda.Device(self.decoder.device):
@@ -82,7 +94,10 @@ class Surface:
                 self.c_devptr = c_ulonglong()
 
     def __del__(self):
-        self.free()
+        try:
+            self.free()
+        except Exception:
+            pass   # best-effort during finalization / shutdown
 
     @property
     def shape(self):
@@ -91,24 +106,28 @@ class Surface:
     @property
     def __cuda_array_interface__(self):
         format = self.format
+        # Planes are stacked every `pitch * aligned_height` bytes. Semi-planar
+        # 4:2:0: aligned_height luma rows, then aligned_height/2 rows of
+        # interleaved U,V (aligned_width samples per row). Planar 4:4:4: three
+        # planes of aligned_height rows each.
+        ah, aw = self.aligned_height, self.aligned_width
+        pitch = self.c_pitch.value
         if format == cudaVideoSurfaceFormat.NV12:
-            assert self.height % 2 == 0
-            shape = (self.height // 2 * 3, self.width)
+            shape = (ah // 2 * 3, aw)
             typestr = "|u1"
-            strides = (self.c_pitch.value, 1)
+            strides = (pitch, 1)
         elif format == cudaVideoSurfaceFormat.P016:
-            assert self.height % 2 == 0
-            shape = (self.height // 2 * 3, self.width)
+            shape = (ah // 2 * 3, aw)
             typestr = "<u2"
-            strides = (self.c_pitch.value, 2)
+            strides = (pitch, 2)
         elif format == cudaVideoSurfaceFormat.YUV444:
-            shape = (3, self.height, self.width)
+            shape = (3, ah, self.width)
             typestr = "|u1"
-            strides = (self.c_pitch.value * self.height, self.c_pitch.value, 1)
+            strides = (pitch * ah, pitch, 1)
         elif format == cudaVideoSurfaceFormat.YUV444_16Bit:
-            shape = (3, self.height, self.width)
+            shape = (3, ah, self.width)
             typestr = "<u2"
-            strides = (self.c_pitch.value * self.height, self.c_pitch.value, 2)
+            strides = (pitch * ah, pitch, 2)
         else:
             raise ValueError(f"unsupported format {format}")
         return {
@@ -134,8 +153,8 @@ class Picture:
     Picture into a Surface use Decoder.map(pic) (the decoder is always
     in scope where mapping happens).
 
-    Slot ownership is managed by the caller via pre_decode/pic_release
-    callbacks.
+    Slot ownership is managed by the caller via the pre_decode /
+    post_decode callbacks.
     """
 
     def __init__(self, index, proc_params, pts):
@@ -144,14 +163,19 @@ class Picture:
         self.pts = pts
 
     def free(self):
-        """No-op. Slot ownership is managed by the caller (player.py)."""
+        """No-op. Slot ownership is managed by the caller."""
         pass
 
 
 def decide_surface_format(
     chroma_format, bit_depth, supported_surface_formats, allow_high=False
 ):
-    """Select the best surface format for the given video parameters."""
+    """Select the best surface format for the given video parameters.
+
+    `allow_high` is a PREFERENCE: keep >8-bit sources at 16 bits when the
+    decoder offers both. It is not a gate — some codec/depth combinations
+    (10-bit AV1, 10-bit 4:4:4 HEVC) only offer 16-bit output, and then the
+    16-bit format is returned regardless."""
     if chroma_format in [
         cudaVideoChromaFormat.YUV420,
         cudaVideoChromaFormat.MONOCHROME,
@@ -173,19 +197,17 @@ def decide_surface_format(
         raise Exception(f"unexpected chroma format {chroma_format}")
 
     if f not in supported_surface_formats:
-        if cudaVideoSurfaceFormat.NV12 in supported_surface_formats:
-            f = cudaVideoSurfaceFormat.NV12
-        elif cudaVideoSurfaceFormat.P016 in supported_surface_formats and allow_high:
-            f = cudaVideoSurfaceFormat.P016
-        elif cudaVideoSurfaceFormat.YUV444 in supported_surface_formats:
-            f = cudaVideoSurfaceFormat.YUV444
-        elif (
-            cudaVideoSurfaceFormat.YUV444_16Bit in supported_surface_formats
-            and allow_high
-        ):
-            f = cudaVideoSurfaceFormat.YUV444_16Bit
+        # Same chroma layout at the other bit depth first, then anything.
+        S = cudaVideoSurfaceFormat
+        twin = {S.NV12: S.P016, S.P016: S.NV12,
+                S.YUV444: S.YUV444_16Bit, S.YUV444_16Bit: S.YUV444}[f]
+        for cand in (twin, S.NV12, S.P016, S.YUV444, S.YUV444_16Bit):
+            if cand in supported_surface_formats:
+                f = cand
+                break
         else:
-            raise Exception("No supported surface format")
+            raise Exception(
+                f"No supported surface format (decoder offers {supported_surface_formats})")
 
     return f
 
@@ -193,9 +215,8 @@ def decide_surface_format(
 class BaseDecoder:
     """NVDEC hardware decoder — thin wrapper around CUVID API.
 
-    Threading and slot ownership are NOT managed here. The caller provides
-    callbacks (pre_decode, pic_release, surface_acquire, surface_release)
-    to handle synchronization.
+    Threading and slot ownership are NOT managed here. Subclasses override
+    pre_decode / post_decode to handle synchronization.
     """
 
     def catch_exception(self, func, return_on_error=0):
@@ -267,8 +288,8 @@ class BaseDecoder:
         assert vf.coded_height <= caps.nMaxHeight, "height too large"
         assert vf.coded_width >= caps.nMinWidth, "width too small"
         assert vf.coded_height >= caps.nMinHeight, "height too small"
-        assert (vf.coded_width >> 4) * (
-            vf.coded_height >> 4
+        assert ((vf.coded_width + 15) >> 4) * (
+            (vf.coded_height + 15) >> 4
         ) <= caps.nMaxMBCount, "too many macroblocks"
 
         supported_surface_formats = []
@@ -287,7 +308,8 @@ class BaseDecoder:
             "num_pictures": p["min_num_pictures"] + 1,
             "num_surfaces": 1 + 1,
             "surface_format": decide_surface_format(
-                p["chroma_format"], p["bit_depth"], p["supported_surface_formats"]
+                p["chroma_format"], p["bit_depth"], p["supported_surface_formats"],
+                allow_high=self.allow_high,
             ),
             "cropping": lambda height, width: {
                 "left": 0,
@@ -314,6 +336,26 @@ class BaseDecoder:
         )
         tr = decision["target_rect"](target_height, target_width)
 
+        # NVDEC only fills even-sized rectangles: asked for an odd width or
+        # height it leaves the last column / row black. So the surface is
+        # always allocated on the next even size, and consumers crop back to
+        # target_width x target_height (see Surface).
+        even = lambda x: (x + 1) & ~1
+        src_width, src_height = c["right"] - c["left"], c["bottom"] - c["top"]
+        surface_width, surface_height = even(target_width), even(target_height)
+        full_rect = tr == {"left": 0, "right": target_width, "top": 0, "bottom": target_height}
+        if full_rect and (surface_width, surface_height) != (target_width, target_height):
+            if (target_width, target_height) == (src_width, src_height):
+                # No scaling requested: widen the SOURCE rectangle onto the
+                # even grid as well, so the copy stays 1:1 and the cropped
+                # result is sample-exact. The extra column / row comes from
+                # the decoder's own padding and is cropped away.
+                src_width, src_height = surface_width, surface_height
+            # else: the source is scaled onto the even surface and one output
+            # column / row is cropped — a stretch of at most one pixel.
+            tr = {"left": 0, "right": surface_width, "top": 0, "bottom": surface_height}
+        self._target_size = (target_width, target_height)
+
         assert (
             decision["num_pictures"] <= 32
         ), f"number of pictures {decision['num_pictures']} > 32 max"
@@ -325,8 +367,8 @@ class BaseDecoder:
         display_area = SRECT(
             left=da.left + c["left"],
             top=da.top + c["top"],
-            right=da.left + c["right"],
-            bottom=da.top + c["bottom"],
+            right=da.left + c["left"] + src_width,
+            bottom=da.top + c["top"] + src_height,
         )
         target_rect = SRECT(
             left=tr["left"], top=tr["top"], right=tr["right"], bottom=tr["bottom"]
@@ -350,8 +392,8 @@ class BaseDecoder:
                 if vf.progressive_sequence
                 else cudaVideoDeinterlaceMode.Adaptive
             ),
-            ulTargetWidth=target_width,
-            ulTargetHeight=target_height,
+            ulTargetWidth=surface_width,
+            ulTargetHeight=surface_height,
             ulNumOutputSurfaces=decision["num_surfaces"],
             vidLock=None,
             target_rect=target_rect,
@@ -384,16 +426,36 @@ class BaseDecoder:
             self.video_format.display_area.right - self.video_format.display_area.left
         )
 
+    def _require_sequence(self):
+        if self._target_size is None:
+            raise RuntimeError(
+                "output geometry is only known once the first packet has been decoded")
+
     @property
     def target_width(self):
-        return self.decode_create_info.ulTargetWidth
+        """Width of the frames this decoder outputs (after crop / scale)."""
+        self._require_sequence()
+        return self._target_size[0]
 
     @property
     def target_height(self):
+        self._require_sequence()
+        return self._target_size[1]
+
+    @property
+    def surface_width(self):
+        """Width of the mapped NVDEC surface: target_width rounded up to even."""
+        self._require_sequence()
+        return self.decode_create_info.ulTargetWidth
+
+    @property
+    def surface_height(self):
+        self._require_sequence()
         return self.decode_create_info.ulTargetHeight
 
     @property
     def surface_format(self):
+        self._require_sequence()
         return self.decode_create_info.OutputFormat
 
     def pre_decode(self, idx):
@@ -459,9 +521,18 @@ class BaseDecoder:
         extradata=None,
         coded_width=0,
         coded_height=0,
+        clock_rate=0,
+        allow_high=False,
     ):
-        self.dirty = False
+        """
+        clock_rate: timestamp units per second (0 = NVDEC's default 10 MHz).
+            The parser uses it to interpolate a timestamp for pictures whose
+            packet was sent without one (pts None in send()).
+        allow_high: prefer 16-bit output surfaces for >8-bit sources.
+        """
         self.decide = decide
+        self.allow_high = allow_high
+        self._target_size = None   # (width, height), set by the sequence callback
         self.exception = None
         self.cuvid_parser = CUvideoparser()
         self.cuvid_decoder = CUvideodecoder()
@@ -494,6 +565,12 @@ class BaseDecoder:
             self.ext_video_info.format.coded_height = coded_height
             self.ext_video_info.format.chroma_format = 1
             copy_len = min(len(extradata), 1024)
+            if copy_len < len(extradata):
+                # Harmless where a bitstream filter also injects the headers
+                # in-band (H.264 / HEVC / MPEG-4); it matters for VC-1.
+                log.info(
+                    f"extradata is {len(extradata)} bytes; only the first 1024 "
+                    f"are passed to the parser (CUVIDEOFORMATEX limit)")
             memmove(self.ext_video_info.raw_seqhdr_data, extradata, copy_len)
             self.ext_video_info.format.seqhdr_data_length = copy_len
             pExtVideoInfo = pointer(self.ext_video_info)
@@ -504,6 +581,7 @@ class BaseDecoder:
         p = CUVIDPARSERPARAMS(
             CodecType=codec,
             ulMaxNumDecodeSurfaces=0,
+            ulClockRate=clock_rate,
             ulErrorThreshold=0,
             ulMaxDisplayDelay=0,
             pUserData=None,
@@ -537,8 +615,13 @@ class BaseDecoder:
         self.post_decode(pic) for each displayed frame.
 
         Args:
-            packet: (pts, data) tuple or None for end-of-stream.
+            packet: (pts, data) tuple or None for end-of-stream. pts may be
+                None when the container has no presentation timestamp for
+                this packet; the parser then interpolates one (see
+                clock_rate).
         """
+        if not self.cuvid_parser:
+            raise RuntimeError("decoder has been freed")
         if packet is None:
             p = CUVIDSOURCEDATAPACKET(
                 flags=(
@@ -551,10 +634,10 @@ class BaseDecoder:
         else:
             pts, data = packet
             p = CUVIDSOURCEDATAPACKET(
-                flags=CUvideopacketflags.TIMESTAMP.value,
+                flags=CUvideopacketflags.TIMESTAMP.value if pts is not None else 0,
                 payload_size=data.shape[0],
                 payload=data.ctypes.data_as(POINTER(c_uint8)),
-                timestamp=pts,
+                timestamp=pts if pts is not None else 0,
             )
         # self.exception relays an error out of a ctypes callback (which
         # can't propagate through the C parser). Clear it as we consume

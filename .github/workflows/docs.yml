@@ -102,6 +102,9 @@ jobs:
               ("src/nvidia_codec/__init__.py", "nvidia_codec"),
               ("src/nvidia_codec/utils/__init__.py", "nvidia_codec.utils"),
               ("src/nvidia_codec/utils/player.py", "nvidia_codec.utils.player"),
+              ("src/nvidia_codec/utils/decode.py", "nvidia_codec.utils.decode"),
+              ("src/nvidia_codec/utils/demux.py", "nvidia_codec.utils.demux"),
+              ("src/nvidia_codec/utils/color.py", "nvidia_codec.utils.color"),
               ("src/nvidia_codec/core/decode.py", "nvidia_codec.core.decode"),
           ]
 

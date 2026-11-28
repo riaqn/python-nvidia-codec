@@ -11,13 +11,14 @@ import functools
 
 from ..ffmpeg.libavformat import FormatContext, AVMediaType, AVCodecID
 from ..ffmpeg.include.libavformat import AV_DISPOSITION_ATTACHED_PIC
+from ..ffmpeg.include.libavcodec import AV_PKT_DATA_DISPLAYMATRIX
 from ..ffmpeg.include.libavutil import (
     AV_NOPTS_VALUE,
     AV_TIME_BASE,
     AVColorRange,
     AVColorSpace,
 )
-from ..ffmpeg.libavutil import dict_get
+from ..ffmpeg.libavutil import dict_get, display_rotation
 
 
 class VideoTrack:
@@ -38,6 +39,16 @@ class VideoTrack:
         color_space: AVColorSpace enum value.
         color_range: AVColorRange enum value.
         attached_pic: True if this is embedded cover art, not real video.
+        timestamped: False for raw elementary streams, whose packets carry
+            no timestamps (the decoder synthesizes them from the frame rate,
+            and can only seek by decoding from the start).
+        rotation: Display rotation in degrees (as ffprobe reports it), 0 if none.
+            Decoded frames are NOT rotated; apply it yourself if you need
+            upright output (phone footage is commonly stored sideways).
+
+    ctypes struct fields of enum type are live VIEWS into libavformat's memory,
+    so everything kept here is either copied out (codec_id) or read on demand
+    while `fc` — which this object keeps alive — is still open.
     """
 
     def __init__(self, fc, stream):
@@ -45,10 +56,8 @@ class VideoTrack:
         self.stream = stream
         self.index = stream.index
         cp = stream.codecpar.contents
-        self.codec_id = cp.codec_id
+        self.codec_id = AVCodecID(cp.codec_id.value)   # detached copy
         self.bit_rate = cp.bit_rate
-        self._color_space = cp.color_space
-        self._color_range = cp.color_range
 
         # Time base
         self._time_base = Fraction(stream.time_base.num, stream.time_base.den)
@@ -59,6 +68,7 @@ class VideoTrack:
         # path read the first packet directly — which both computed 0 via the
         # packet's unset 0/1 time_base AND swallowed the IDR, dropping the
         # whole first GOP from decode.)
+        self.timestamped = True
         self._start_time = stream.start_time
         if self._start_time == AV_NOPTS_VALUE:
             fc.probe()
@@ -70,10 +80,39 @@ class VideoTrack:
                 )
             else:
                 # Timestamp-less stream (e.g. raw Annex-B .h264): packets carry
-                # no pts at all; frames() yields AV_NOPTS_VALUE and pts2time
-                # returns None. Anchor at 0 so time2pts is at least defined.
+                # no pts at all. The decoder has NVDEC count frames at the
+                # bitstream's frame rate instead, starting from 0.
                 self._start_time = 0
+                self.timestamped = False
 
+
+    @functools.cached_property
+    def _color_space(self):
+        # MP4 without a `colr` atom (and other containers that only carry the
+        # tag inside the bitstream's VUI) report UNSPECIFIED until the stream
+        # has been probed. Reading it once at open — as this used to — made
+        # BT.709 material decode with the BT.601 default.
+        cp = self.stream.codecpar.contents
+        if cp.color_space.value == AVColorSpace.UNSPECIFIED:
+            self.fc.probe()
+        return AVColorSpace(cp.color_space.value)
+
+    @functools.cached_property
+    def _color_range(self):
+        cp = self.stream.codecpar.contents
+        if cp.color_range.value == AVColorRange.UNSPECIFIED:
+            self.fc.probe()
+        return AVColorRange(cp.color_range.value)
+
+    @functools.cached_property
+    def rotation(self):
+        cp = self.stream.codecpar.contents
+        for i in range(cp.nb_coded_side_data):
+            sd = cp.coded_side_data[i]
+            if sd.type == AV_PKT_DATA_DISPLAYMATRIX and sd.size >= 36:
+                r = display_rotation(sd.data)
+                return 0.0 if r != r else float(r)      # NaN -> 0
+        return 0.0
 
     @property
     def attached_pic(self):
@@ -156,21 +195,40 @@ class VideoTrack:
                 tier = "H" if (ed[1] >> 5) & 0x1 else "L"
                 profile_idc = ed[1] & 0x1F
                 level_idc = ed[12]
-                return f"hev1.{profile_space}{profile_idc}.4.{tier}{level_idc}"
+                # ISO/IEC 14496-15 E.3: the 32 general_profile_compatibility
+                # flags in REVERSE bit order as hex, then the six constraint
+                # bytes as hex with trailing zero bytes dropped.
+                compat = int(f"{int.from_bytes(ed[2:6], 'big'):032b}"[::-1], 2)
+                constraints = bytes(ed[6:12]).rstrip(b"\x00")
+                return (f"hev1.{profile_space}{profile_idc}.{compat:X}.{tier}{level_idc}"
+                        + "".join(f".{b:02X}" for b in constraints))
             # Same M2TS fallback. cp.profile == general_profile_idc;
             # cp.level == general_level_idc (×30 of human-readable). We
-            # assume profile_space=empty and Main tier (L) — true for
-            # essentially all consumer HEVC; compat="4" matches Main.
+            # assume profile_space=empty, Main tier (L) and the usual
+            # compatibility flags (Main also flags Main10: reversed 0x6;
+            # otherwise just the profile's own bit) — true for essentially
+            # all consumer HEVC. Constraint bytes need the raw SPS: omitted.
             self.fc.probe()
             if cp.profile > 0 and cp.level > 0:
-                return f"hev1.{cp.profile}.4.L{cp.level}"
+                compat = 6 if cp.profile == 1 else 1 << cp.profile
+                return f"hev1.{cp.profile}.{compat:X}.L{cp.level}"
         if self.codec_id == AVCodecID.VP9:
-            return "vp09.00.10.08"
+            # vp09.<profile>.<level>.<bitDepth>. Profiles 0/1 are 8-bit; 2/3
+            # are high bit depth (10 assumed; 12 is not distinguishable from
+            # container metadata). Level isn't in the container: 1.0 claimed.
+            if cp.profile < 0:
+                self.fc.probe()
+            profile = cp.profile if 0 <= cp.profile <= 3 else 0
+            return f"vp09.{profile:02d}.10.{8 if profile < 2 else 10:02d}"
         if self.codec_id == AVCodecID.AV1 and ed and len(ed) >= 4:
+            # av1C: byte1 = seq_profile(3) seq_level_idx_0(5);
+            # byte2 = seq_tier_0(1) high_bitdepth(1) twelve_bit(1) ...
             profile = (ed[1] >> 5) & 0x7
             level = ed[1] & 0x1F
             tier = (ed[2] >> 7) & 0x1
-            bit_depth = {"0": 8, "1": 10, "2": 12}.get(str((ed[2] >> 5) & 0x3), 8)
+            high_bitdepth = (ed[2] >> 6) & 0x1
+            twelve_bit = (ed[2] >> 5) & 0x1
+            bit_depth = (12 if twelve_bit else 10) if high_bitdepth else 8
             return f'av01.{profile}.{level:02d}{"H" if tier else "M"}.{bit_depth:02d}'
         if self.codec_id == AVCodecID.MPEG4:
             return "mp4v.20.9"
@@ -238,6 +296,8 @@ class VideoTrack:
         return timedelta(seconds=float(self._duration_pts * self._time_base))
 
     def color_space(self, default=AVColorSpace.UNSPECIFIED):
+        """The stream's YCbCr matrix tag, or `default` if it has none. May
+        probe the stream on first use (see _color_space)."""
         r = self._color_space
         return default if r == AVColorSpace.UNSPECIFIED else r
 
@@ -265,6 +325,8 @@ class AudioTrack:
     """Metadata for a single audio track in a container.
 
     Attributes:
+        fc: The parent FormatContext (kept alive by this object — `stream`
+            points into its memory).
         index: Stream index in the container.
         codec_id: AVCodecID enum value.
         mime_codec: MIME codec string (e.g. 'mp4a.40.2').
@@ -273,13 +335,21 @@ class AudioTrack:
         bit_rate: Stream bitrate.
     """
 
-    def __init__(self, stream):
+    def __init__(self, fc, stream):
+        self.fc = fc
         self.stream = stream
         self.index = stream.index
         cp = stream.codecpar.contents
-        self.codec_id = cp.codec_id
-        self.sample_rate = cp.sample_rate
+        self.codec_id = AVCodecID(cp.codec_id.value)   # detached copy
         self.bit_rate = cp.bit_rate
+
+    @functools.cached_property
+    def sample_rate(self):
+        # MP3 and other header-less streams don't know it until probed.
+        cp = self.stream.codecpar.contents
+        if cp.sample_rate == 0:
+            self.fc.probe()
+        return cp.sample_rate
 
     @functools.cached_property
     def mime_codec(self):
@@ -337,5 +407,5 @@ def parse(url):
         if codec_type == AVMediaType.VIDEO:
             tracks.append(VideoTrack(fc, s))
         elif codec_type == AVMediaType.AUDIO:
-            tracks.append(AudioTrack(s))
+            tracks.append(AudioTrack(fc, s))
     return tracks

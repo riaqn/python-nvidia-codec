@@ -1,6 +1,5 @@
 from ctypes import *
 from errno import ENOENT
-import struct
 from .libavutil import *
 
 AVERROR_ENOENT = -ENOENT

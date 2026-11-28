@@ -3,6 +3,7 @@
 # not pyav
 
 from ctypes import *
+import threading
 
 from .include.libavutil import *
 from .include.libavcodec import *
@@ -31,18 +32,28 @@ if _major != 63:
 
 
 class FormatContext:
+    """An opened demuxer.
+
+    libavformat contexts are not thread-safe, and this one is shared between
+    a decoder's producer thread (reading packets) and whatever thread touches
+    lazily-probed track metadata (duration, colour tags, ...). Every call
+    into libavformat therefore goes through `self._lock`.
+    """
+
     def __init__(self, url: str):
+        self._lock = threading.RLock()
         ptr = POINTER(AVFormatContext)()
         url = c_char_p(url.encode("utf-8"))
         check(lib.avformat_open_input(byref(ptr), url, None, None))
         self.av = ptr.contents
 
     def __del__(self):
-        if hasattr(self, "av"):
+        if lib is not None and hasattr(self, "av"):   # lib is None once the module is torn down at exit
             lib.avformat_close_input(byref(pointer(self.av)))
 
     def read_packet(self, pkt: Packet):
-        check(lib.av_read_frame(byref(self.av), byref(pkt.av)))
+        with self._lock:
+            check(lib.av_read_frame(byref(self.av), byref(pkt.av)))
 
     def read_packets(self, stream: AVStream):
         while True:
@@ -60,26 +71,42 @@ class FormatContext:
                 yield pkt  # ownership transferred outside
 
     def find_stream_info(self):
-        check(lib.avformat_find_stream_info(byref(self.av), None))
+        with self._lock:
+            check(lib.avformat_find_stream_info(byref(self.av), None))
 
     def probe(self):
-        """Probe stream info. Safe to call multiple times (no-op after first)."""
-        if getattr(self, '_probed', False):
-            return
-        self.find_stream_info()
-        self._probed = True
+        """Probe stream info. Safe to call multiple times (no-op after first)
+        and from any thread. Packets read while probing are buffered by
+        libavformat and returned by later reads, so nothing is lost."""
+        with self._lock:
+            if getattr(self, '_probed', False):
+                return
+            self.find_stream_info()
+            self._probed = True
 
     def seek_file(self, stream: AVStream, ts: int, min_ts=-(2**63), max_ts=(2**63) - 1):
-        check(
-            lib.avformat_seek_file(
-                byref(self.av),
-                c_int(stream.index),
-                c_int64(min_ts),
-                c_int64(ts),
-                c_int64(max_ts),
-                c_int(0),
+        with self._lock:
+            check(
+                lib.avformat_seek_file(
+                    byref(self.av),
+                    c_int(stream.index),
+                    c_int64(min_ts),
+                    c_int64(ts),
+                    c_int64(max_ts),
+                    c_int(0),
+                )
             )
-        )
+
+    def seek_start(self):
+        """Rewind to the first byte of the input."""
+        AVSEEK_FLAG_BYTE = 2
+        with self._lock:
+            check(
+                lib.avformat_seek_file(
+                    byref(self.av), c_int(-1), c_int64(-(2**63)), c_int64(0),
+                    c_int64(2**63 - 1), c_int(AVSEEK_FLAG_BYTE),
+                )
+            )
 
     @staticmethod
     def index_get_entry_from_timestamp(

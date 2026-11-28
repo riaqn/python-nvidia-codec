@@ -17,18 +17,19 @@ Quick Start:
         time, frame = player.screenshot(timedelta(seconds=30), torch.uint8)
 
 Requirements:
+    - Linux, Python 3.13+
     - NVIDIA GPU with NVDEC support
-    - NVIDIA driver with libnvcuvid.so
-    - FFmpeg 9.x (for demuxing)
+    - NVIDIA driver (libnvcuvid.so.1, libcuda.so.1; no CUDA toolkit needed)
+    - FFmpeg 9.x shared libraries (for demuxing)
     - PyTorch with CUDA support
 
 Supported Codecs:
     - H.264 (AVC)
-    - HEVC (H.265)
-    - VP9
+    - HEVC (H.265), 8/10-bit, 4:2:0 and 4:4:4
+    - VP8, VP9
     - AV1 (requires Ampere or newer GPU)
-    - MPEG4
-    - VC1 / WMV3
+    - MPEG-1, MPEG-2, MPEG-4
+    - VC1 / WMV3 (older GPUs)
 
 Exceptions:
     CodecNotSupportedError: Raised when the GPU doesn't support the video codec.

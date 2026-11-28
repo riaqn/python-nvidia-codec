@@ -17,27 +17,19 @@ lib = cdll.LoadLibrary('libavcodec.so.63')
 av_packet_alloc = lib.av_packet_alloc
 av_packet_alloc.restype = POINTER(AVPacket)
 
-# def packet_alloc():
-#     p = av_packet_alloc()    
-#     return cast(p, POINTER(AVPacket)).contents
-
-# def packet_free(pkt):
-#     p = pointer(pkt)
-#     lib.av_packet_free(byref(p))
-
-# def packet_unref(pkt):
-#     lib.av_packet_unref(byref(pkt))
-
 class Packet:
     def __init__(self):
         ptr = av_packet_alloc()
+        if not ptr:
+            raise MemoryError("av_packet_alloc failed")
         self.av = ptr.contents
 
     def unref(self):
         lib.av_packet_unref(byref(self.av))
 
     def __del__(self):
-        lib.av_packet_free(byref(pointer(self.av)))
+        if lib is not None and hasattr(self, 'av'):    # lib is None once the module is torn down at exit
+            lib.av_packet_free(byref(pointer(self.av)))
 
 class BSFContext:
     def __init__(self, filters : str, codecpar : AVCodecParameters, time_base : AVRational):
@@ -49,15 +41,15 @@ class BSFContext:
             check(lib.av_bsf_list_parse_str(c_char_p(filters.encode('utf-8')), byref(ptr)))
 
         self.av = ptr.contents
-        f = lib.avcodec_parameters_alloc
-        f.restype = POINTER(AVCodecParameters)
-        self.av.par_in = f()
+        # par_in is already allocated by av_bsf_alloc — copy INTO it. (Assigning
+        # a fresh avcodec_parameters_alloc() here leaked the original.)
         check(lib.avcodec_parameters_copy(self.av.par_in, byref(codecpar)))
         self.av.time_base_in = time_base
         check(lib.av_bsf_init(byref(self.av)))
 
     def __del__(self):
-        lib.av_bsf_free(byref(pointer(self.av)))
+        if lib is not None and hasattr(self, 'av'):
+            lib.av_bsf_free(byref(pointer(self.av)))
 
     def flush(self):
         lib.av_bsf_flush(byref(self.av))

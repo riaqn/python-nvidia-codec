@@ -199,10 +199,10 @@ def test_10bit_allow_high_matches_8bit(clip10):
         assert p.surface_format == cudaVideoSurfaceFormat.P016
         assert hi.shape == (3, H, W)
         assert 0.0 <= hi.min() and hi.max() <= 1.0
-        # yuv420p export is 8-bit only: the error is reported in-band
+        # yuv420p export rounds the 16-bit surface down to 8 bits
         _, r = next(iter(p.frames(torch.uint8, start=timedelta(0),
                                   pixel_format="yuv420p")))
-        assert isinstance(r, ValueError)
+        assert r.dtype == torch.uint8 and r.shape == (H * W * 3 // 2,)
     # 10-bit rounds to 8-bit at most 1/255 off, plus matrix rounding
     assert (hi - lo).abs().max() < 0.02
 

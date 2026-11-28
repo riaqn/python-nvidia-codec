@@ -9,55 +9,97 @@ Supported input formats:
     - YUV444 (8-bit 4:4:4)
     - YUV444_16Bit (16-bit 4:4:4)
 
-Supported color spaces:
+Supported color spaces (YCbCr matrices):
     - BT.470BG / SMPTE 170M (SD video, PAL/NTSC)
     - BT.709 (HD video)
     - BT.2020 NCL (UHD/4K video)
+    - SMPTE 240M, FCC (legacy)
 
 Supported color ranges:
     - MPEG (limited range: Y 16-235, UV 16-240)
     - JPEG (full range: 0-255)
+
+Only the matrix and range are applied. Transfer characteristics and
+primaries are NOT touched: HDR (PQ / HLG) material comes out as PQ / HLG
+encoded BT.2020 RGB, not tone-mapped.
+
+Odd frame sizes are supported: 4:2:0 chroma then covers ceil(w/2) x
+ceil(h/2) samples and the last chroma row/column is shared by one luma
+row/column instead of two.
 """
 import torch
+import torch.nn.functional as F
 from ..ffmpeg.include.libavutil import AVColorRange, AVColorSpace
 from ..core.cuviddec import cudaVideoSurfaceFormat
 from ..core.decode import Surface
 
-def to_yuv420p(surface : Surface):
-    """De-interleave/subsample a decoded surface into a contiguous planar I420
-    (yuv420p) uint8 CUDA tensor: Y (H·W) ++ U (H·W/4) ++ V (H·W/4).
+_SEMI_PLANAR = (cudaVideoSurfaceFormat.NV12, cudaVideoSurfaceFormat.P016)
+_PLANAR = (cudaVideoSurfaceFormat.YUV444, cudaVideoSurfaceFormat.YUV444_16Bit)
+_16BIT = (cudaVideoSurfaceFormat.P016, cudaVideoSurfaceFormat.YUV444_16Bit)
 
-    Unlike convert() — which applies the YUV→RGB color matrix — this does NO
-    color math, only plane layout: for NV12 (semi-planar 4:2:0) it splits the
-    interleaved chroma; for YUV444 (planar 4:4:4) it box-averages the full-res
-    chroma 2×2 down to 4:2:0. 8-bit only (NV12 / YUV444). Half the bytes of rgb24
-    and no matrix round-trip; the encoder consumes yuv420p directly. Returns a 1D
-    tensor of length H·W·3//2, ready for `.cpu().numpy().tobytes()`."""
+# (Kr, Kb) luma coefficients per matrix
+_KR_KB = {
+    AVColorSpace.BT470BG: (0.299, 0.114),
+    AVColorSpace.SMPTE170M: (0.299, 0.114),
+    AVColorSpace.BT709: (0.2126, 0.0722),
+    AVColorSpace.BT2020_NCL: (0.2627, 0.0593),
+    AVColorSpace.SMPTE240M: (0.212, 0.087),
+    AVColorSpace.FCC: (0.30, 0.11),
+}
+
+
+def _planes(surface: Surface):
+    """Y, U, V views of a mapped surface, cropped to the true frame size.
+    For 4:2:0 formats U and V are (ceil(h/2), ceil(w/2)); for 4:4:4, (h, w)."""
     fmt = surface.format
     width, height = surface.width, surface.height
     YUV = torch.as_tensor(surface, device=f'cuda:{surface.decoder.device}')
-    if fmt == cudaVideoSurfaceFormat.NV12:
-        Y = YUV[:height, :]          # (H, W)
-        UV = YUV[height:, :]         # (H/2, W): U,V interleaved
-        U = UV[:, 0::2]              # (H/2, W/2)
-        V = UV[:, 1::2]              # (H/2, W/2)
-    elif fmt == cudaVideoSurfaceFormat.YUV444:
-        # planar 4:4:4 → 4:2:0: keep Y full-res, box-average chroma 2×2. Plane
-        # layout mirrors convert() (3-plane tensor, or 3 planes stacked H·3).
-        if YUV.ndim == 3:
-            Y, U444, V444 = YUV[0], YUV[1], YUV[2]           # each (H, W)
-        else:
-            Y = YUV[:height, :]
-            U444 = YUV[height:height * 2, :]
-            V444 = YUV[height * 2:height * 3, :]
-        eh, ew = height // 2 * 2, width // 2 * 2
-        def _sub(c):                 # (H, W) 4:4:4 → (H/2, W/2) box-average, uint8
-            c = c[:eh, :ew].contiguous().to(torch.float32).reshape(eh // 2, 2, ew // 2, 2)
-            return c.mean(dim=(1, 3)).round().clamp(0, 255).to(torch.uint8)
-        U, V = _sub(U444), _sub(V444)
-    else:
-        raise ValueError(f"to_yuv420p: NV12/YUV444 8-bit only, got {fmt}")
-    # reshape(-1) copies the (possibly pitch-strided) planes to contiguous.
+    if fmt in _SEMI_PLANAR:
+        ah = surface.aligned_height
+        Y = YUV[:height, :width]
+        UV = YUV[ah:, :]             # (ah/2, aligned_width): U,V interleaved
+        return Y, UV[:, 0::2], UV[:, 1::2]
+    if fmt in _PLANAR:
+        return YUV[0, :height], YUV[1, :height], YUV[2, :height]
+    raise ValueError(f'unsupported surface format {fmt}')
+
+
+def _source_depth(surface: Surface):
+    """Bit depth of the samples as the bitstream coded them."""
+    return surface.decoder.video_format.bit_depth_luma_minus8 + 8
+
+
+def to_yuv420p(surface : Surface):
+    """De-interleave/subsample a decoded surface into a contiguous planar I420
+    (yuv420p) uint8 CUDA tensor: Y (H·W) ++ U ++ V, where each chroma plane is
+    ceil(H/2)·ceil(W/2) samples.
+
+    Unlike convert() — which applies the YUV→RGB color matrix — this does NO
+    color math, only plane layout: for semi-planar 4:2:0 (NV12 / P016) it
+    splits the interleaved chroma; for planar 4:4:4 it box-averages the
+    full-res chroma 2×2 down to 4:2:0. 16-bit surfaces are rounded to 8 bits.
+    Half the bytes of rgb24 and no matrix round-trip; an encoder consumes
+    yuv420p directly. Returns a 1D tensor, ready for
+    `.cpu().numpy().tobytes()`."""
+    fmt = surface.format
+    Y, U, V = _planes(surface)
+
+    def _to8(p):                     # 16-bit MSB-aligned → 8-bit, rounded
+        return ((p.to(torch.int32) + 128) >> 8).clamp_(max=255).to(torch.uint8)
+
+    if fmt in _PLANAR:
+        def _sub(c):                 # (H, W) → (ceil(H/2), ceil(W/2)) box-average
+            c = c.to(torch.float32)
+            if fmt in _16BIT:
+                c = c / 256
+            c = F.avg_pool2d(c[None, None], 2, ceil_mode=True, count_include_pad=False)[0, 0]
+            return c.round().clamp_(0, 255).to(torch.uint8)
+        U, V = _sub(U), _sub(V)
+        if fmt in _16BIT:
+            Y = _to8(Y)
+    elif fmt in _16BIT:
+        Y, U, V = _to8(Y), _to8(U), _to8(V)
+    # reshape(-1) copies the (pitch-strided) planes to contiguous.
     return torch.cat([Y.reshape(-1), U.reshape(-1), V.reshape(-1)])
 
 
@@ -69,7 +111,8 @@ def convert(surface : Surface,
 
     Performs color space conversion from YUV to RGB on the GPU using PyTorch.
     The conversion accounts for the video's color space (color matrix) and
-    color range (limited vs full range).
+    color range (limited vs full range). 4:2:0 chroma is upsampled by sample
+    replication.
 
     Args:
         surface: Decoded Surface object from the NVDEC decoder.
@@ -77,106 +120,61 @@ def convert(surface : Surface,
         source_range: Color range of the input (AVColorRange.MPEG for limited,
             AVColorRange.JPEG for full range).
         target_dtype: PyTorch dtype for the output tensor:
-            - torch.uint8: Output values in [0, 255]
-            - torch.float32: Output values normalized to [0, 1]
-            - torch.float16: Output values normalized to [0, 1]
+            - torch.uint8: Output values in [0, 255], rounded to nearest
+            - torch.float16 / float32 / float64: Output values in [0, 1]
 
     Returns:
         torch.Tensor of shape [3, H, W] representing RGB image on GPU.
-        Channel order is R, G, B. Values are clamped to valid range.
+        Channel order is R, G, B. Values are clamped to valid range; nominal
+        white maps to exactly 255 / 1.0.
 
     Raises:
-        ValueError: If surface format, color range, or target dtype is unsupported.
-        Exception: If color space is unsupported.
+        ValueError: If surface format, color space, color range, or target
+            dtype is unsupported.
     """
+    if target_dtype != torch.uint8 and not target_dtype.is_floating_point:
+        raise ValueError(f'unsupported target dtype {target_dtype}')
+    if source_space not in _KR_KB:
+        raise ValueError(f"Unsupported color space {source_space}")
+    kr, kb = _KR_KB[source_space]
+    kg = 1 - kr - kb
 
-    width = surface.width
-    height = surface.height
+    width, height = surface.width, surface.height
+    fmt = surface.format
+    Y, U, V = _planes(surface)
 
-    format = surface.format
-    
-    YUV = torch.as_tensor(surface, device=f'cuda:{surface.decoder.device}')
-
-    if format in (cudaVideoSurfaceFormat.NV12, cudaVideoSurfaceFormat.P016):
-        h,w = YUV.shape
-        assert width == w
-        assert height % 2 == 0
-        assert width % 2 == 0
-        assert height // 2 * 3 == h
-
-        Y = YUV[:height,:]
-        UV = YUV[height:,:]
-        U = UV[:,0::2]
-        V = UV[:,1::2]
-    elif format in (cudaVideoSurfaceFormat.YUV444, cudaVideoSurfaceFormat.YUV444_16Bit):
-        if YUV.ndim == 3:
-            Y = YUV[0]
-            U = YUV[1]
-            V = YUV[2]
-        else:
-            h,w = YUV.shape
-            assert width == w
-            assert height * 3 == h
-            Y = YUV[:height,:]
-            U = YUV[height:height * 2,:]
-            V = YUV[height*2:,:]
+    # Scale of the stored samples. 8-bit surfaces hold plain 8-bit codes.
+    # 16-bit surfaces hold the n-bit code MSB-aligned (code << (16 - n)), so
+    # limited-range levels (which scale with 2^(n-8)) land on exact multiples
+    # of 256 whatever n is, while the full-range maximum depends on n.
+    if fmt in _16BIT:
+        n = max(_source_depth(surface), 9)
+        unit, peak, mid = 256.0, float(((1 << n) - 1) << (16 - n)), 32768.0
     else:
-        raise ValueError(f'unsupported surface format {format}')
+        unit, peak, mid = 1.0, 255.0, 128.0
 
-    if format in (cudaVideoSurfaceFormat.NV12, cudaVideoSurfaceFormat.YUV444):
-        bit8 = 0
-    elif format in (cudaVideoSurfaceFormat.P016, cudaVideoSurfaceFormat.YUV444_16Bit):
-        bit8 = 8
-    else:
-        raise ValueError(f'unsupported surface format {format}')
-
-    #normalize
     if source_range == AVColorRange.MPEG:
-        y = (Y.type(torch.float) - (16 << bit8)) / (220 << bit8)
-        u = (U.type(torch.float) - (128 << bit8)) / (224 << bit8)
-        v = (V.type(torch.float) - (128 << bit8)) / (224 << bit8)
+        y = (Y.to(torch.float32) - 16 * unit) / (219 * unit)
+        u = (U.to(torch.float32) - 128 * unit) / (224 * unit)
+        v = (V.to(torch.float32) - 128 * unit) / (224 * unit)
     elif source_range == AVColorRange.JPEG:
-        y = Y.type(torch.float) / (256 << bit8)
-        u = (U.type(torch.float) - (128 << bit8)) / (256 << bit8)
-        v = (V.type(torch.float) - (128 << bit8)) / (256 << bit8)
+        y = Y.to(torch.float32) / peak
+        u = (U.to(torch.float32) - mid) / peak
+        v = (V.to(torch.float32) - mid) / peak
     else:
         raise ValueError(f'unsupported source range {source_range}')
 
-    if source_space in [AVColorSpace.BT470BG, AVColorSpace.SMPTE170M]:
-        m = [[1, 0, 1.402], [1, -0.34414, -0.71414], [1, 1.772, 0]]
-    elif source_space == AVColorSpace.BT709:
-        m = [[1, 0, 1.5748], [1, -0.1873, -0.4681], [1, 1.8556, 0]]
-    elif source_space == AVColorSpace.BT2020_NCL:
-        # https://gist.github.com/yohhoy/dafa5a47dade85d8b40625261af3776a
-        m = [[1, 0, 1.4746], [1, -0.1646, -0.5714], [1, 1.8814, 0]]
-    else:
-        raise Exception(f"Unsupported color space {source_space}")
+    if fmt in _SEMI_PLANAR:
+        # chroma is subsampled: replicate 2x2, crop the overhang of odd sizes
+        u = u.repeat_interleave(2, dim=0).repeat_interleave(2, dim=1)[:height, :width]
+        v = v.repeat_interleave(2, dim=0).repeat_interleave(2, dim=1)[:height, :width]
 
-    m = torch.as_tensor(m, device=YUV.device)
-
-    y = torch.tensordot(m[:,0], y, ([], [])) # will be shape 3, h,w
-    u = torch.tensordot(m[:,1], u, ([], []))
-    v = torch.tensordot(m[:,2], v, ([], []))
-
-    if format in (cudaVideoSurfaceFormat.NV12, cudaVideoSurfaceFormat.P016):
-        # u,v is subsampled
-        u = u.repeat_interleave(repeats=2, dim=1).repeat_interleave(repeats=2, dim=2)
-        v = v.repeat_interleave(repeats=2, dim=1).repeat_interleave(repeats=2, dim=2)
-        # print(u)
-    elif format in (cudaVideoSurfaceFormat.YUV444, cudaVideoSurfaceFormat.YUV444_16Bit):
-        pass
-    else:
-        raise ValueError(f'unsupported surface format {surface}')
-
-    # print(torch.mean(y), torch.mean(u), torch.mean(v))
-    rgb = y + u + v
+    rgb = torch.stack((
+        y + (2 * (1 - kr)) * v,
+        y - (2 * kb * (1 - kb) / kg) * u - (2 * kr * (1 - kr) / kg) * v,
+        y + (2 * (1 - kb)) * u,
+    ))
 
     if target_dtype == torch.uint8:
-        rgb = torch.clamp(rgb * 256, 0.5, 255.5)
-    elif target_dtype in (torch.float, torch.float16, torch.float32, torch.float64):
-        rgb = torch.clamp(rgb, 0, 1)
-    else:
-        raise ValueError(f'unsupported target dtype {target_dtype}')
-
-    rgb = rgb.type(target_dtype)
-    return rgb
+        return rgb.mul_(255).round_().clamp_(0, 255).to(torch.uint8)
+    return rgb.clamp_(0, 1).to(target_dtype)

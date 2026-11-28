@@ -63,6 +63,15 @@ class AVCodecID(TypedCEnumeration(c_int)):
     AAC_LATM = 0x15031
     OPUS = 0x1503C
 
+AV_PKT_DATA_DISPLAYMATRIX = 5
+
+class AVPacketSideData(Structure):
+    _fields_ = [
+        ('data', POINTER(c_uint8)),
+        ('size', c_size_t),
+        ('type', c_int),
+    ]
+
 class AVCodecParameters(Structure):
     _fields_ = [
         ('codec_type', AVMediaType),
@@ -70,7 +79,7 @@ class AVCodecParameters(Structure):
         ('codec_tag', c_uint32),
         ('extradata', POINTER(c_uint8)),
         ('extradata_size', c_int),
-        ('coded_side_data', c_void_p),
+        ('coded_side_data', POINTER(AVPacketSideData)),
         ('nb_coded_side_data', c_int),
         ('format', c_int),
         ('bit_rate', c_int64),

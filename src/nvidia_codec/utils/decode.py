@@ -5,6 +5,7 @@ from datetime import timedelta
 from fractions import Fraction
 import numpy as np
 from queue import Queue, ShutDown
+import sys
 import threading
 import weakref
 
@@ -17,7 +18,7 @@ from ..ffmpeg.include.libavutil import (
     AVColorSpace,
 )
 from .compat import av2cuda, extract_stream_ptr
-from ..core.decode import BaseDecoder, Picture, Surface, decide_surface_format
+from ..core.decode import BaseDecoder, Picture, Surface
 from ..ffmpeg.common import AVException
 from .color import convert, to_yuv420p
 from .demux import VideoTrack
@@ -96,6 +97,77 @@ class OwnedPicture:
         return OwnedSurface(self._decoder, self._pic, stream)
 
 
+class _Converted:
+    """A screenshot the producer already had to convert (its slot was about
+    to be reused); queued in place of an OwnedPicture."""
+
+    def __init__(self, result):
+        self.result = result     # (timedelta, frame_or_exception)
+
+
+class _Held:
+    """The newest decoded picture, kept UNCONVERTED until it is actually needed.
+
+    "The frame on screen at time T" is the last picture with pts <= T, which
+    is only known once a later picture shows up — so the walk towards T has
+    to hang on to a running candidate. Converting every candidate would cost
+    a full colour conversion per decoded frame; locking the candidate's slot
+    (as this used to) self-deadlocks the decoding thread as soon as NVDEC
+    wants that very slot back. Instead the picture is merely remembered, and
+    a reclaim hook converts it (`make(pic)`) at the last possible moment:
+    from pre_decode, right before NVDEC overwrites the slot.
+
+    Single-threaded by construction: set/take/clear and the hook all run on
+    the thread that is driving the decoder.
+    """
+
+    def __init__(self, decoder, make):
+        self._decoder = decoder
+        self._make = make
+        self._pic = None
+        self._value = None
+        self._has = False
+
+    def __bool__(self):
+        return self._has
+
+    def set(self, pic):
+        self.clear()
+        self._pic = pic
+        self._has = True
+        self._decoder._reclaim_hooks[pic.index] = self._materialise
+
+    def _materialise(self):
+        pic, self._pic = self._pic, None
+        self._decoder._reclaim_hooks.pop(pic.index, None)
+        self._value = self._make(pic)
+
+    def take_picture(self):
+        """The held picture itself if it is still intact in its slot (and
+        release it), else None — use take() for the converted value then."""
+        if self._pic is None:
+            return None
+        pic = self._pic
+        self.clear()
+        return pic
+
+    def take(self):
+        """make(pic) for the held picture, or None if nothing is held."""
+        if not self._has:
+            return None
+        if self._pic is not None:
+            self._materialise()
+        value, self._value, self._has = self._value, None, False
+        return value
+
+    def clear(self):
+        if self._pic is not None:
+            self._decoder._reclaim_hooks.pop(self._pic.index, None)
+        self._pic = None
+        self._value = None
+        self._has = False
+
+
 class Decoder(BaseDecoder):
     """GPU-accelerated decoder for a single VideoTrack.
 
@@ -103,17 +175,23 @@ class Decoder(BaseDecoder):
     high-level decode methods (screenshot, screenshots).
 
     Owns all synchronization:
-    - Per-slot semaphores for picture slots (pre_decode blocks, OwnedPicture.free releases)
+    - Per-slot locks for picture slots (pre_decode blocks, OwnedPicture.free releases)
     - Surface semaphore for cuvidMapVideoFrame64 (OwnedSurface manages)
+    - The producer thread behind frames() / screenshots(): at most one runs
+      at a time. Starting another operation, or free(), cancels and joins it
+      first, so the NVDEC decoder is never torn down or re-entered while a
+      producer is inside it.
 
     Args:
         num_pictures: Callable(min_pics) -> int, returns the total number of
             picture slots (must be >= min_pics and <= 32). Higher values allow
             better pipelining between decode and consumer threads.
             Default: lambda min_pics: min_pics + 4.
-        allow_high: Keep >8-bit sources at 16 bits (P016 / YUV444_16Bit
-            surfaces) instead of letting NVDEC round them to 8-bit NV12 /
-            YUV444. convert() handles both; to_yuv420p() is 8-bit only.
+        allow_high: Prefer 16-bit surfaces (P016 / YUV444_16Bit) for >8-bit
+            sources instead of letting NVDEC round them to 8 bits. Sources
+            for which the GPU only offers 16-bit output (10-bit AV1, 10-bit
+            4:4:4 HEVC) use it regardless. Both paths produce the same RGB
+            range; the 16-bit one keeps the extra precision for float dtypes.
     """
 
     def __init__(
@@ -131,6 +209,35 @@ class Decoder(BaseDecoder):
         self._surface_sem = None
         self._slots = {}  # slot_idx -> Picture, tracks what's in each decode buffer
         self._recent = collections.deque()  # recent frames in display order, reset on seek
+        self._reclaim_hooks = {}  # slot_idx -> callable run just before NVDEC reuses the slot
+        self._worker = None  # (thread, queue) of the running frames()/screenshots() producer
+        self._container_has_pts = False  # saw a packet whose pts differs from its dts
+        # VP8 / VP9 never reorder: a frame is displayed while its own packet
+        # is being fed. NVDEC's timestamp queue, however, counts one entry per
+        # DECODED picture, so every hidden (alt-ref) frame — packed into a
+        # superframe with a visible one — makes the visible frame come out
+        # with the previous timestamp and leaves all later frames one behind
+        # until the next keyframe. For these codecs the display timestamp is
+        # therefore taken from the packet in flight (see post_decode).
+        self._pts_from_packet = track.codec_id in (AVCodecID.VP8, AVCodecID.VP9)
+        self._cur_pts = None  # pts of the packet currently inside send()
+
+        # Everything that may need to probe the stream is resolved HERE, on the
+        # caller's thread and before any packet is read: colour tags (MP4
+        # without a colr atom only has them in the bitstream), extradata and
+        # frame size. Doing it lazily from a decode callback would race the
+        # producer thread, and doing it after the BSF copied codecpar would
+        # leave the BSF without the probed extradata.
+        self._color_space = track.color_space(AVColorSpace.BT470BG)
+        self._color_range = track.color_range(AVColorRange.MPEG)
+        extradata = track.extradata
+        coded_width, coded_height = track.width, track.height
+
+        # Timestamp units per second, when that is a whole number: lets the
+        # NVDEC parser interpolate a pts for packets the container left
+        # without one (see _pump).
+        tb = track._time_base
+        self._clock_rate = tb.denominator if tb.numerator == 1 and tb.denominator < 2**31 else 0
 
         codec_id = track.codec_id
         if codec_id == AVCodecID.HEVC:
@@ -161,10 +268,6 @@ class Decoder(BaseDecoder):
                 "num_pictures": num_pics,
                 "num_surfaces": 1,
             }
-            if allow_high:
-                d["surface_format"] = decide_surface_format(
-                    p["chroma_format"], p["bit_depth"],
-                    p["supported_surface_formats"], allow_high=True)
             if target_size is not None:
                 d["target_size"] = target_size
             if cropping is not None:
@@ -177,9 +280,11 @@ class Decoder(BaseDecoder):
             av2cuda(codec_id),
             decide=decide,
             device=torch.cuda.current_device() if device is None else device,
-            extradata=track.extradata,
-            coded_width=track.width,
-            coded_height=track.height,
+            extradata=extradata,
+            coded_width=coded_width,
+            coded_height=coded_height,
+            clock_rate=self._clock_rate,
+            allow_high=allow_high,
         )
 
     @property
@@ -187,21 +292,127 @@ class Decoder(BaseDecoder):
         """Track duration as a timedelta, or None if the container doesn't say."""
         return self.track.duration
 
+    @property
+    def width(self):
+        """Display width. Before the first packet is decoded NVDEC hasn't
+        seen a sequence header yet; the container's value is reported."""
+        return super().width if self.cuvid_decoder else self.track.width
+
+    @property
+    def height(self):
+        return super().height if self.cuvid_decoder else self.track.height
+
     def pre_decode(self, idx):
-        """NVDEC reclaims slot idx. Clear tracking, wait for consumer if held."""
+        """NVDEC reclaims slot idx. Give a _Held candidate its last chance to
+        be converted, clear tracking, wait for the consumer if it owns the slot."""
+        hook = self._reclaim_hooks.pop(idx, None)
+        if hook is not None:
+            hook()
         self._slots.pop(idx, None)
         with self._slot_locks[idx]:
             pass
 
+    # ---- producer-thread lifecycle -------------------------------------
+
+    @staticmethod
+    def _drain(q):
+        """Empty a shut-down queue, releasing the slot of every queued picture."""
+        try:
+            while True:
+                item = q.get()
+                if isinstance(item, tuple) and item and isinstance(item[0], OwnedPicture):
+                    item[0].free()
+        except ShutDown:
+            pass
+
+    def _start_worker(self, target, args, q):
+        self._stop_worker()
+        thread = threading.Thread(target=target, args=args, daemon=True)
+        self._worker = (thread, q)
+        thread.start()
+        return thread
+
+    def _finish_worker(self, thread, q):
+        """Cancel a producer and wait until it is out of the decoder.
+
+        Shutting the queue is the cancel signal (see _pump). Every place the
+        producer can block is then unblocked from here: q.put raises ShutDown,
+        and a wait on a picture slot ends once the queued pictures owning
+        slots are drained. What remains is bounded C calls, so the join loop
+        terminates — and it must not time out: carrying on while the producer
+        is still inside libnvcuvid is what crashes.
+        """
+        if sys is None or sys.is_finalizing():
+            return   # interpreter teardown: threads are frozen, modules half gone
+        try:
+            q.shutdown()
+        except Exception:
+            pass
+        while True:
+            self._drain(q)
+            try:
+                thread.join(0.05)
+            except RuntimeError:
+                break   # joining ourselves, or the interpreter is finalizing
+            if not thread.is_alive():
+                break
+        self._drain(q)
+        if self._worker is not None and self._worker[0] is thread:
+            self._worker = None
+
+    def _stop_worker(self):
+        worker = getattr(self, '_worker', None)
+        if worker is not None:
+            self._finish_worker(*worker)
+
+    def _put_owned(self, q, pic, tag):
+        """Queue (OwnedPicture(pic), tag). If the queue was shut meanwhile the
+        slot lock is released again — otherwise it would stay locked forever
+        and the next decode into that slot would hang."""
+        owned = OwnedPicture(self, pic)
+        try:
+            q.put((owned, tag))
+        except BaseException:
+            owned.free()
+            raise
+
+    def free(self):
+        """Release the NVDEC decoder. Stops a running frames()/screenshots()
+        producer first; their generators then simply end."""
+        if sys is None or sys.is_finalizing():
+            return   # daemon producers are frozen; the OS reclaims the GPU context
+        self._stop_worker()
+        super().free()
+
     def post_decode(self, pic):
         """NVDEC releases slot for display. Record in tracking."""
         if pic is not None:
+            if self._pts_from_packet and self._cur_pts is not None:
+                pic.pts = self._cur_pts
             self._slots[pic.index] = pic
             self._recent.append(pic)
 
     def _is_valid(self, pic):
         """Check if a picture's slot hasn't been overwritten by NVDEC."""
         return self._slots.get(pic.index) is pic
+
+    def _recent_at(self, target_pts):
+        """The frame on screen at target_pts if the current contiguous decode
+        run already covers it: the newest frame in _recent with pts <= target,
+        provided a later frame (or that exact pts) was decoded too.
+
+        Returns (found, pic). found=False: not covered — decode on / seek.
+        found=True, pic=None: covered, but that frame's slot has already been
+        reused. An OLDER frame whose slot happens to survive (reference
+        frames outlive the B-frames displayed after them) is NOT a substitute
+        — handing that out was a silent off-by-a-few-frames error.
+        """
+        if not self._recent or self._recent[-1].pts < target_pts:
+            return False, None
+        best = next((p for p in reversed(self._recent) if p.pts <= target_pts), None)
+        if best is None:
+            return False, None
+        return True, (best if self._is_valid(best) else None)
 
     def with_callbacks(self, func, post_decode=None):
         """Run func() with a temporary post_decode extension.
@@ -254,7 +465,13 @@ class Decoder(BaseDecoder):
         packet/frame traversal. Only if avformat cannot seek the container at all do we
         fall back to the in-memory-index path (then BOF)."""
         try:
-            self._native_seek_to_keyframe(target_pts)
+            if self.track.timestamped:
+                self._native_seek_to_keyframe(target_pts)
+            else:
+                # Raw elementary stream: the demuxer has no notion of time, so
+                # the only position it can find reliably is the beginning.
+                # The NVDEC parser restarts its frame count from there too.
+                self.track.fc.seek_start()
         except AVException:
             kts = self._keyframe_before(target_pts)
             if kts is None:
@@ -331,12 +548,7 @@ class Decoder(BaseDecoder):
             if pixel_format == 'yuv420p':
                 frame = to_yuv420p(surface)
             else:
-                frame = convert(
-                    surface,
-                    self.track.color_space(AVColorSpace.BT470BG),
-                    self.track.color_range(AVColorRange.MPEG),
-                    dtype,
-                )
+                frame = convert(surface, self._color_space, self._color_range, dtype)
             return (t, frame)
         except Exception as e:
             return (t, e)
@@ -346,30 +558,41 @@ class Decoder(BaseDecoder):
     def screenshot(self, target: timedelta, dtype: torch.dtype, accurate: bool = False):
         """Extract a frame at the specified timestamp. Synchronous (no thread).
 
-        Returns (timedelta, frame).
-        """
-        target_pts = self.track.time2pts(target)
+        accurate=False returns the keyframe at or before `target` (fast);
+        accurate=True decodes forward to the frame actually on screen at
+        `target`. A target past the end yields the last frame.
 
+        Returns (timedelta, frame). Raises NoFrameError if nothing could be
+        decoded there, or the conversion's own error (e.g. ValueError for an
+        unsupported colour matrix).
+        """
+        self._stop_worker()
+        target_pts = self.track.time2pts(target)
+        t, frame = self._screenshot(target_pts, dtype, accurate, target)
+        if isinstance(frame, Exception):
+            raise frame
+        return t, frame
+
+    def _screenshot(self, target_pts, dtype, accurate, target):
         # Serve from _recent without seeking only when the current contiguous decode run
-        # has already reached PAST target — then the largest cached frame ≤ target is the
-        # genuine on-screen frame. Requiring a frame > target avoids returning a stale
-        # pre-jump frame (and is what previously made far-forward targets decode-walk:
-        # the old code trusted _keyframe_before, which returns a stale near-t0 keyframe
-        # for far targets before Cues are parsed).
-        if len(self._recent) > 0 and any(p.pts > target_pts for p in self._recent):
-            best = next((p for p in reversed(self._recent)
-                         if p.pts <= target_pts and self._is_valid(p)), None)
-            if best is not None:
-                return self._map_and_convert(best, dtype)
+        # has already reached target — then the newest cached frame ≤ target is the
+        # genuine on-screen frame (see _recent_at). Otherwise, or if that frame's slot
+        # is gone, seek.
+        found, best = self._recent_at(target_pts)
+        if found and best is not None:
+            return self._map_and_convert(best, dtype)
 
         # Cache miss → native seek to the keyframe ≤ target, then decode forward. The
         # demuxer's read_seek is O(1) (lazy-parses MKV Cues; byte-bisects otherwise), so
         # this never BOF-walks. See _seek_before_pts.
         self._seek_before_pts(target_pts)
 
-        # Decode packet by packet, map+free in callback (synchronous, no deadlock risk).
+        # Decode packet by packet. In accurate mode the running candidate (last
+        # frame ≤ target) is only remembered, not converted — see _Held — so a
+        # long GOP costs one colour conversion, not one per frame.
         result = [None]
         done = [False]
+        held = _Held(self, lambda pic: self._map_and_convert(pic, dtype))
 
         def _post(pic):
             if done[0] or pic is None:
@@ -378,13 +601,19 @@ class Decoder(BaseDecoder):
                 result[0] = self._map_and_convert(pic, dtype)
                 done[0] = True
             elif pic.pts > target_pts:
-                if result[0] is None:
+                result[0] = held.take()
+                if result[0] is None:      # nothing at or before target: first frame after
                     result[0] = self._map_and_convert(pic, dtype)
                 done[0] = True
             else:
-                result[0] = self._map_and_convert(pic, dtype)
+                held.set(pic)
 
-        self._pump(lambda: done[0], _post)
+        try:
+            self._pump(lambda: done[0], _post)
+            if result[0] is None:
+                result[0] = held.take()    # EOF: the last frame is the one on screen
+        finally:
+            held.clear()
 
         if result[0] is None:
             raise NoFrameError(f"No frame found at {target}")
@@ -407,12 +636,52 @@ class Decoder(BaseDecoder):
         for pkt in self.bsf.filter(self.track.fc.read_packets(self.track.stream), reuse=True):
             if out_q is not None and out_q.is_shutdown:
                 raise ShutDown
-            self.with_callbacks(
-                lambda pkt=pkt: self.send((pkt.av.pts if pkt.av.pts != AV_NOPTS_VALUE else pkt.av.dts, np.ctypeslib.as_array(pkt.av.data, (pkt.av.size,)))),
-                post_decode=post_decode)
+            if pkt.av.size <= 0 or not pkt.av.data:
+                continue    # side-data-only packet: nothing to decode
+            self._cur_pts = self._packet_pts(pkt)
+            try:
+                self.with_callbacks(
+                    lambda pkt=pkt: self.send((self._cur_pts, np.ctypeslib.as_array(pkt.av.data, (pkt.av.size,)))),
+                    post_decode=post_decode)
+            finally:
+                self._cur_pts = None
             if done():
                 return
         self.with_callbacks(lambda: self.send(None), post_decode=post_decode)
+
+    def _packet_pts(self, pkt):
+        """Timestamp to hand NVDEC with this packet, or None to let its parser
+        make one up.
+
+        NVDEC does not keep a timestamp attached to "its" picture: it hands
+        the pending timestamps back in ascending order as frames are
+        displayed. So what matters is that the SET of values fed in equals
+        the set of display times. Three cases when the packet has no pts:
+
+        - No dts either (raw elementary stream): None. The parser counts
+          frames at the bitstream's own frame rate, in _clock_rate units,
+          starting from 0.
+        - The container does carry presentation times — some earlier packet
+          had pts != dts — and merely skipped this one (MPEG-PS / VOB stamp
+          only the first frame of each PES packet): None, the parser
+          interpolates from its neighbours. Substituting dts here is wrong
+          for every reordered frame and yielded duplicate and backwards
+          timestamps.
+        - The container only has decode times (AVI: pts absent or equal to
+          dts throughout): dts for every such packet. Sorted, they are the
+          display times shifted by the constant reorder delay — regular and
+          monotonic, which the parser's interpolation is not for MPEG-4.
+        """
+        pts, dts = pkt.av.pts, pkt.av.dts
+        if pts != AV_NOPTS_VALUE:
+            if dts != AV_NOPTS_VALUE and pts != dts:
+                self._container_has_pts = True
+            return pts
+        if dts == AV_NOPTS_VALUE:
+            return None
+        if self._container_has_pts and self._clock_rate:
+            return None
+        return dts
 
     def _screenshot_keyframe(self, pic_q, kts):
         """Seek to keyframe kts (if not None), then decode until one frame arrives.
@@ -424,7 +693,7 @@ class Decoder(BaseDecoder):
             if result[0] is not None or pic is None:
                 return
             result[0] = pic.pts
-            pic_q.put((OwnedPicture(self, pic), kts))
+            self._put_owned(pic_q, pic, kts)
         try:
             if kts is not None:
                 self._seek_to_keyframe(kts)
@@ -441,30 +710,63 @@ class Decoder(BaseDecoder):
             pic_q.put(((kts, e), kts))
         return result[0]
 
-    def _decode_forward_to(self, target_pts, pic_q):
-        """Decode forward (no seek) to target_pts; queue one frame, or raise.
+    def _decode_forward_to(self, target_pts, pic_q, dtype):
+        """Decode forward (no seek) to target_pts; queue the frame on screen
+        at target_pts, or raise.
 
         Contract:
-        - Success: queue the most recent frame from _recent with pts <= target.
+        - Success: queue the newest frame with pts <= target — as an
+          OwnedPicture if its slot is still intact, or as a _Converted result
+          if the producer had to convert it before NVDEC reused the slot.
           Returns None.
-        - Skip (first post-target frame found, but _recent has no usable frame
-          with pts <= target): raises NoFrameError. Nothing queued.
+        - Skip (the stream jumps past target with no frame at or before it in
+          this decode run): raises NoFrameError. Nothing queued.
         - EOF: raises EOFError. Nothing queued.
         - Decoder exceptions propagate directly. Nothing queued.
         """
+        # Already covered by what was decoded before this call?
+        found, best = self._recent_at(target_pts)
+        if found:
+            if best is None:
+                raise NoFrameError(f"frame at {target_pts} is no longer available")
+            self._put_owned(pic_q, best, None)
+            return
+
         # outcome: None=not done; True=frame queued; pts int=skip at that pts.
         outcome = [None]
+        held = _Held(self, lambda pic: self._map_and_convert(pic, dtype))
+        # The last frame of the previous run is the candidate until a newer
+        # one at or before target shows up.
+        if self._recent and self._is_valid(self._recent[-1]):
+            held.set(self._recent[-1])
+
+        def _queue_held():
+            pic = held.take_picture()
+            if pic is not None:
+                self._put_owned(pic_q, pic, None)
+                return True
+            result = held.take()
+            if result is not None:
+                pic_q.put((_Converted(result), None))
+                return True
+            return False
+
         def _post(pic):
             if outcome[0] is not None or pic is None:
                 return
-            if pic.pts >= target_pts:
-                best = next((p for p in reversed(self._recent) if p.pts <= target_pts and self._is_valid(p)), None)
-                if best is None:
-                    outcome[0] = pic.pts
-                else:
-                    pic_q.put((OwnedPicture(self, best), None))
-                    outcome[0] = True
-        self._pump(lambda: outcome[0] is not None, _post, pic_q)
+            if pic.pts < target_pts:
+                held.set(pic)
+            elif pic.pts == target_pts:
+                held.clear()
+                self._put_owned(pic_q, pic, None)
+                outcome[0] = True
+            else:
+                outcome[0] = True if _queue_held() else pic.pts
+
+        try:
+            self._pump(lambda: outcome[0] is not None, _post, pic_q)
+        finally:
+            held.clear()
         if outcome[0] is True:
             return
         if outcome[0] is not None:
@@ -506,7 +808,7 @@ class Decoder(BaseDecoder):
             return None
         return entry.timestamp
 
-    def _screenshots_decode(self, max_interval, start_kts, pic_q):
+    def _screenshots_decode(self, max_interval, start_kts, pic_q, dtype):
         """Decode loop for screenshots.
 
         Loop: get next frame → put on queue → should_seek to decide whether
@@ -555,7 +857,7 @@ class Decoder(BaseDecoder):
                 for j in range(1, n):
                     target = current_pts + gap * j // n
                     try:
-                        self._decode_forward_to(target, pic_q)
+                        self._decode_forward_to(target, pic_q, dtype)
                     except ShutDown:
                         raise
                     except Exception as e:
@@ -569,7 +871,7 @@ class Decoder(BaseDecoder):
                 while True:
                     current_pts += max_gap
                     try:
-                        self._decode_forward_to(current_pts, pic_q)
+                        self._decode_forward_to(current_pts, pic_q, dtype)
                     except ShutDown:
                         raise
                     except EOFError:
@@ -578,16 +880,16 @@ class Decoder(BaseDecoder):
                         # sample and stop.
                         best = next((p for p in reversed(self._recent) if self._is_valid(p)), None)
                         if best is not None:
-                            pic_q.put((OwnedPicture(self, best), None))
+                            self._put_owned(pic_q, best, None)
                         break
                     except Exception as e:
                         pic_q.put(((current_pts, e), None))
                         break
                 break
 
-    def _screenshots_thread(self, max_interval, start_kts, pic_q):
+    def _screenshots_thread(self, max_interval, start_kts, pic_q, dtype):
         try:
-            self._screenshots_decode(max_interval, start_kts, pic_q)
+            self._screenshots_decode(max_interval, start_kts, pic_q, dtype)
             pic_q.put(None)
         except ShutDown:
             pass  # consumer no longer interested
@@ -604,19 +906,15 @@ class Decoder(BaseDecoder):
             (timedelta, frame_or_exception, kts_timedelta_or_none)
         """
         pic_q = Queue()
-        thread = threading.Thread(
-            target=self._screenshots_thread,
-            args=(max_interval, start_kts, pic_q),
-            daemon=True,
-        )
-        thread.start()
+        thread = self._start_worker(
+            self._screenshots_thread, (max_interval, start_kts, pic_q, dtype), pic_q)
 
         try:
             while True:
                 try:
                     item = pic_q.get()
                 except ShutDown:
-                    break   # someone shut our queue — stop cleanly
+                    break   # cancelled (free(), or another operation started)
                 if item is None:
                     break
                 if isinstance(item, Exception):
@@ -626,24 +924,16 @@ class Decoder(BaseDecoder):
                 if isinstance(payload, OwnedPicture):
                     t, frame_or_err = self._map_and_convert(payload, dtype)
                     yield (t, frame_or_err, kts_td)
+                elif isinstance(payload, _Converted):
+                    t, frame_or_err = payload.result
+                    yield (t, frame_or_err, kts_td)
                 else:
                     err_pts, exc = payload
                     yield (self.track.pts2time(err_pts), exc, kts_td)
         finally:
-            pic_q.shutdown()
-            try:
-                while True:
-                    item = pic_q.get()
-                    if item is None:
-                        break
-                    if isinstance(item, Exception):
-                        raise item from None
-                    payload, _ = item
-                    if isinstance(payload, OwnedPicture):
-                        payload.free()
-            except ShutDown:
-                pass
-            thread.join(timeout=5)
+            # Consumer is done (exhausted / break / close / error): cancel the
+            # producer, release every queued picture's slot, and wait for it.
+            self._finish_worker(thread, pic_q)
 
     def _frames_thread(self, dtype, end_pts, q, start_pts, pixel_format='rgb'):
         # _Stop: reached end_pts — the requested [start, end] window is
@@ -655,54 +945,51 @@ class Decoder(BaseDecoder):
 
         # If start_pts is given, the first yielded pic must be the one
         # with the LARGEST pts <= start_pts (the frame "on screen" at
-        # `start`). Phase 1: walk forward keeping a running best
-        # candidate (held in an OwnedPicture so NVDEC can't reuse its
-        # slot). When a pic with pts > start_pts arrives, the candidate
-        # is the answer — emit it, then enter phase 2 and emit every
-        # subsequent pic normally.
-        candidate = [None]   # OwnedPicture or None
+        # `start`). Phase 1: walk forward remembering the running best
+        # candidate (a _Held: unconverted, and rescued by a reclaim hook
+        # if NVDEC wants its slot back). When a pic with pts > start_pts
+        # arrives, the candidate is the answer — emit it, then enter
+        # phase 2 and emit every subsequent pic normally.
         emitting = [start_pts is None]
 
-        def _emit(pic):
-            # Capture pic.pts (int track pts) BEFORE _map_and_convert
-            # frees the pic — the queued item carries the raw int so
-            # callers get bit-exact pts (no float round-trip loss).
+        def _convert(pic):
+            # Capture pic.pts (int track pts) — the queued item carries the
+            # raw int so callers get bit-exact pts (no float round-trip loss).
             pts_int = pic.pts
             _, frame_or_err = self._map_and_convert(pic, dtype, pixel_format)
             evt = None
             if not isinstance(frame_or_err, Exception):
                 evt = torch.cuda.Event()
                 evt.record(stream=torch.cuda.current_stream(self.device))
-            q.put((pts_int, frame_or_err, evt))   # blocks if queue full
+            return (pts_int, frame_or_err, evt)
+
+        candidate = _Held(self, _convert)
 
         def _post(pic):
             if pic is None:
                 return
             if not emitting[0]:
                 if pic.pts <= start_pts:
-                    # Better candidate. Free the previous one (releases
-                    # its slot back to NVDEC) and own this one.
-                    if candidate[0] is not None:
-                        candidate[0].free()
-                    candidate[0] = OwnedPicture(self, pic)
+                    candidate.set(pic)     # better candidate
                     return
-                # First pic past start_pts: emit the candidate (or this
+                # First pic past start_pts: emit the candidate (or just this
                 # pic, if no earlier frame existed) and switch to phase 2.
-                if candidate[0] is not None:
-                    _emit(candidate[0])    # _map_and_convert calls .free()
-                    candidate[0] = None
+                item = candidate.take()
+                if item is not None:
+                    q.put(item)
                 emitting[0] = True
                 # Fall through to emit this pic too.
             if end_pts is not None and pic.pts > end_pts:
                 raise _Stop
-            _emit(pic)
+            q.put(_convert(pic))           # blocks if queue full
         try:
             self._pump(lambda: False, _post, q)
             # EOF before any pic crossed start_pts: emit the final
             # candidate if we ever found one.
-            if not emitting[0] and candidate[0] is not None:
-                _emit(candidate[0])
-                candidate[0] = None
+            if not emitting[0]:
+                item = candidate.take()
+                if item is not None:
+                    q.put(item)
         except _Stop:
             pass
         except ShutDown:
@@ -713,9 +1000,7 @@ class Decoder(BaseDecoder):
             except ShutDown:
                 pass
         finally:
-            if candidate[0] is not None:
-                candidate[0].free()
-                candidate[0] = None
+            candidate.clear()
             try:
                 q.put(None)
             except ShutDown:
@@ -731,16 +1016,16 @@ class Decoder(BaseDecoder):
         POSITION: without `start` / `start_pts` this does NOT rewind. It
         decodes from wherever the demuxer currently is — the beginning on
         a fresh Decoder, but after a `screenshot()`, `screenshots()` or an
-        exhausted `frames()` it resumes from there (and yields nothing if
-        that was EOF). Pass `start=timedelta(0)` to decode from the start
-        of the file regardless of what ran before.
+        earlier `frames()` it carries on from where the demuxer was left
+        (which is ahead of the last frame you were handed, by whatever was
+        buffered; nothing if that was EOF). Pass `start=timedelta(0)` to
+        decode from the start of the file regardless of what ran before.
 
         The yielded `int_pts` is the raw track pts (same units as
         `pic.pts`, including the demuxer's `start_time` offset). Pass
         through `track.pts2time(pts)` if you need a `timedelta`. Yielding
         the integer directly avoids the lossy round-trip through float
-        seconds (`pts2time` is float-valued; `time2pts` truncates the
-        inverse) that breaks boundary-frame alignment when callers
+        seconds that breaks boundary-frame alignment when callers
         re-feed timestamps back to the decoder.
 
         `start` / `start_pts` (mutually exclusive, optional): the first
@@ -750,22 +1035,44 @@ class Decoder(BaseDecoder):
         seconds. `start` (timedelta) is a convenience that calls
         `time2pts` internally.
 
-        `end` / `end_pts` (mutually exclusive, optional): stop right
-        after the first frame past this point. Same `int` vs `timedelta`
-        choice as `start`.
+        `end` / `end_pts` (mutually exclusive, optional): the last yielded
+        frame is the last one with pts ≤ end; decoding stops at the first
+        frame past it. Same `int` vs `timedelta` choice as `start`.
+
+        `pixel_format`: 'rgb' → (3, H, W) RGB tensor of `dtype` (uint8 or a
+        floating dtype); 'yuv420p' → 1D planar I420 uint8 tensor (`dtype`
+        is ignored).
+
+        Arguments are validated when frames() is called, not at the first
+        next().
 
         Streams via a bounded queue: the producer thread maps + frees each
         picture inline (so the slot is released back to NVDEC immediately),
         then puts the converted CUDA tensor on a queue of size `queue_size`.
         A bounded queue gives backpressure — the producer blocks when the
-        consumer is slow, capping VRAM use to roughly `queue_size` frames.
+        consumer is slow, capping VRAM use to roughly `queue_size` frames
+        (16 float32 4K frames are ~1.6 GB: lower it for large frames).
         A CUDA Event is recorded per frame; the consumer must synchronize
         on it before reading the tensor (the generator does this for you).
         """
-        if end_pts is None and end is not None:
+        if pixel_format not in ('rgb', 'yuv420p'):
+            raise ValueError(f"pixel_format must be 'rgb' or 'yuv420p', not {pixel_format!r}")
+        if pixel_format == 'rgb' and dtype != torch.uint8 and not dtype.is_floating_point:
+            raise ValueError(f"unsupported dtype {dtype} for rgb output")
+        if start is not None and start_pts is not None:
+            raise ValueError("pass either start or start_pts, not both")
+        if end is not None and end_pts is not None:
+            raise ValueError("pass either end or end_pts, not both")
+        if queue_size < 1:
+            raise ValueError("queue_size must be >= 1")
+        if end is not None:
             end_pts = self.track.time2pts(end)
-        if start_pts is None and start is not None:
+        if start is not None:
             start_pts = self.track.time2pts(start)
+        return self._frames(dtype, start_pts, end_pts, queue_size, pixel_format)
+
+    def _frames(self, dtype, start_pts, end_pts, queue_size, pixel_format):
+        self._stop_worker()
         if start_pts is not None:
             # Native demuxer seek to the keyframe <= start_pts. Delegating to
             # read_seek (rather than the in-memory index via _keyframe_before)
@@ -775,18 +1082,14 @@ class Decoder(BaseDecoder):
             self._seek_before_pts(start_pts)
 
         q = Queue(maxsize=queue_size)
-        thread = threading.Thread(
-            target=self._frames_thread,
-            args=(dtype, end_pts, q, start_pts, pixel_format),
-            daemon=True,
-        )
-        thread.start()
+        thread = self._start_worker(
+            self._frames_thread, (dtype, end_pts, q, start_pts, pixel_format), q)
         try:
             while True:
                 try:
                     item = q.get()
                 except ShutDown:
-                    break   # someone shut our queue — stop cleanly
+                    break   # cancelled (free(), or another operation started)
                 if item is None:
                     break
                 if isinstance(item, Exception):
@@ -800,21 +1103,7 @@ class Decoder(BaseDecoder):
             # Shutting q is the cancel signal: a producer blocked in
             # q.put wakes with ShutDown, and a producer mid seek-walk
             # sees q.is_shutdown on its next _pump packet and unwinds.
-            # Then join. The timeout is a backstop only — a producer
-            # truly stuck inside a single libnvcuvid C call can't be
-            # interrupted, but the seek walk never reaches that state.
-            try:
-                q.shutdown()
-            except Exception:
-                pass
-            thread.join(timeout=5)
+            self._finish_worker(thread, q)
 
-    # free(), __del__, __enter__, __exit__ inherited from BaseDecoder.
-    # NOTE: do NOT call free() explicitly while a frames()/screenshots()
-    # producer may be running — cuvidDestroyDecoder would race the
-    # producer's in-flight cuvidDecodePicture and SEGV inside libnvcuvid.
-    # The safe path is to stop the worker first (shut its queue — which
-    # the generator's own teardown does on close/drop) and then drop all
-    # refs; the producer holds a ref to this Decoder via its bound
-    # method, so __del__ (and thus free()) only runs once the producer
-    # has exited and the last external ref is gone.
+    # __del__, __enter__, __exit__ are inherited from BaseDecoder and call
+    # free() above, which stops the producer before destroying the decoder.

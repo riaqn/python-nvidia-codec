@@ -6,10 +6,13 @@ A Pythonic library for NVIDIA Video Codec (NVDEC).
 
 ## Requirements
 
-- Python 3.10+
+- Linux, Python 3.13+
 - NVIDIA GPU with NVDEC support
-- NVIDIA driver with `libnvcuvid.so`
-- FFmpeg 9.x (for demuxing)
+- NVIDIA driver (provides `libnvcuvid.so.1` and `libcuda.so.1`; the CUDA
+  toolkit is **not** needed)
+- FFmpeg 9.x shared libraries for demuxing (`libavformat.so.63`,
+  `libavcodec.so.63`, `libavutil.so.61`)
+- PyTorch with CUDA support, NumPy
 
 ## Installation
 
@@ -89,10 +92,28 @@ for timestamp, frame in player.frames(torch.float32):
 
 Codec support depends on your GPU:
 - H.264 (AVC)
-- H.265 (HEVC)
-- VP9
-- AV1 (Ampere+)
+- H.265 (HEVC), including 10-bit and 4:4:4
+- VP8, VP9 (including 10-bit)
+- AV1 (Ampere+), including 10-bit
+- MPEG-1, MPEG-2, MPEG-4 Part 2
 - VC1/WMV3 (older GPUs only, removed in Turing)
+
+Sources deeper than 8 bits are rounded to 8 bits by default; pass
+`allow_high=True` to keep 16-bit surfaces where the GPU offers both. Odd
+frame sizes are supported.
+
+## Color
+
+`frames()` / `screenshot()` return RGB converted with the stream's own YCbCr
+matrix and range tags (BT.601, BT.709, BT.2020 NCL, SMPTE 240M, FCC; limited
+or full range). Untagged streams are treated as BT.601 limited range. Only
+the matrix and range are applied: HDR material is **not** tone-mapped, it
+comes out PQ/HLG encoded. Nominal white maps to exactly 255 (or 1.0 for
+float dtypes). `frames(pixel_format='yuv420p')` skips color math entirely and
+returns the planar YUV samples.
+
+`VideoTrack.rotation` reports the container's display rotation (phone footage
+is often stored sideways); decoded frames are not rotated for you.
 
 ## Why another Python library for NVIDIA Codec?
 
@@ -110,17 +131,23 @@ Codec support depends on your GPU:
 ## Limitations
 
 - **One consumer per `Decoder`.** A `Decoder`/`Player` instance serves one
-  `frames()`, `screenshots()` or `screenshot()` call at a time. Use separate
-  instances (from any threads) for concurrent decodes of the same or different
-  files.
+  `frames()`, `screenshots()` or `screenshot()` call at a time. Starting
+  another one, or calling `free()` / leaving the `with` block, cancels the
+  one in progress: its generator simply ends. Use separate instances (from
+  any threads) for concurrent decodes of the same or different files.
 - **No mid-stream resolution or codec changes.** The NVDEC decoder is created
   from the first sequence header; a later sequence with a different coded
   size, chroma format or bit depth raises `decoder already initialized with
   different format`. Split such files per segment.
 - **Timestamp-less elementary streams** (e.g. raw Annex-B `.h264`/`.hevc`)
-  carry no pts: `frames()` yields `AV_NOPTS_VALUE` for every frame,
-  `pts2time` returns `None`, and `screenshot()` cannot locate a time. Mux
-  into a container first.
+  carry no pts. Timestamps are synthesized by counting frames at the
+  bitstream's frame rate from 0, the duration is unknown, and every seek
+  decodes from the start of the file. Mux into a container for anything long.
+- **AVI and other DTS-only containers** have no presentation timestamps;
+  frames come out evenly spaced but may be labelled one reorder delay early.
+- **FFmpeg logging is silenced process-wide** on import (the demuxers are
+  noisy on stderr for perfectly good files). Use
+  `nvidia_codec.ffmpeg.libavutil.set_log_level(AV_LOG_WARNING)` to get it back.
 - **Embedded cover art** (`attached_pic` streams) is skipped by `Player`
   and reported by `VideoTrack.attached_pic` from `parse()`.
 
@@ -129,9 +156,9 @@ Codec support depends on your GPU:
 - [x] Decoding
 - Color Conversion
   - Source Format: NV12, P016, YUV444, YUV444_16Bit
-  - Target Format: RGB24, RGB48, RGB444P, RGB444P16
+  - Target Format: planar RGB (uint8 or float, CHW), planar YUV 4:2:0 (uint8)
   - Color Ranges: MPEG (limited), JPEG (full)
-  - Color Space: BT.601, BT.709, BT.2020
+  - Color Space: BT.601, BT.709, BT.2020 NCL, SMPTE 240M, FCC
 - [x] Built-in cropping and scaling via NV decoder
 - [x] Thread-friendly (one consumer per decoder; decoders are independent)
 - [ ] Encoder
