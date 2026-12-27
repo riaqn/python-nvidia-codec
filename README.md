@@ -148,8 +148,8 @@ or full range). Untagged streams are treated as limited range, with the
 matrix chosen by frame size as players do: BT.709 for HD (at least 1280 wide
 or more than 576 tall), BT.601 below that. Only the matrix and range are
 applied: HDR material is **not** tone-mapped, it comes out PQ/HLG encoded. Nominal white maps to exactly 255 (or 1.0 for
-float dtypes). `frames(pixel_format='yuv420p')` skips color math entirely and
-returns the planar YUV samples.
+float dtypes). `frames(torch.uint8, pixel_format='yuv420p')` skips color
+conversion and returns the planar YUV samples.
 
 ### Rotation
 
