@@ -686,8 +686,9 @@ class Decoder(BaseDecoder):
                 stream.wait_event(self._surface_read)
             surface = self.map(pic, extract_stream_ptr(stream))
             try:
-                if pixel_format == 'yuv420p':
-                    frame = to_yuv420p(surface, self._color_range)
+                if pixel_format in ('yuv420p', 'yuv420p10le'):
+                    depth = 10 if pixel_format == 'yuv420p10le' else 8
+                    frame = to_yuv420p(surface, self._color_range, bit_depth=depth)
                     if self._rot_k:
                         frame = rotate_yuv420p(frame, surface.width, surface.height, self._rot_k)
                 else:
@@ -1057,8 +1058,10 @@ class Decoder(BaseDecoder):
         frame past it. Same `int` vs `timedelta` choice as `start`.
 
         `pixel_format`: 'rgb' → (3, H, W) RGB tensor of `dtype` (uint8 or a
-        floating dtype); 'yuv420p' → 1D planar I420 uint8 tensor (`dtype`
-        is ignored).
+        floating dtype). 'yuv420p' and 'yuv420p10le' return flat Y, U, V
+        planes as uint8 and uint16 (0–1023) respectively, ignoring `dtype`.
+        Use allow_high=True to preserve 10-bit samples. If NVDEC reduced
+        a high-bit-depth source to 8 bits, 'yuv420p10le' yields a ValueError.
 
         Arguments are validated when frames() is called, not at the first
         next().
@@ -1072,8 +1075,8 @@ class Decoder(BaseDecoder):
         A CUDA Event is recorded per frame; the consumer must synchronize
         on it before reading the tensor (the generator does this for you).
         """
-        if pixel_format not in ('rgb', 'yuv420p'):
-            raise ValueError(f"pixel_format must be 'rgb' or 'yuv420p', not {pixel_format!r}")
+        if pixel_format not in ('rgb', 'yuv420p', 'yuv420p10le'):
+            raise ValueError(f"pixel_format must be 'rgb', 'yuv420p' or 'yuv420p10le', got {pixel_format!r}")
         if pixel_format == 'rgb':
             self._validate_dtype(dtype)
         if start is not None and start_pts is not None:

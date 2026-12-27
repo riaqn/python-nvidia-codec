@@ -64,6 +64,30 @@ decode from the beginning again. To return to an exact frame, pass its
 integer presentation timestamp as `start_pts`. This avoids rounding to
 the nearest microsecond when converting to a `timedelta`.
 
+### Decode planar 10-bit YUV
+
+```python
+from nvidia_codec.utils import Player
+import torch
+
+with Player("clip.mp4", allow_high=True) as player:
+    for pts, frame in player.frames(torch.uint16, pixel_format="yuv420p10le"):
+        if isinstance(frame, Exception):
+            raise frame
+        # One contiguous CUDA tensor. Copy to the CPU only for raw byte output.
+        raw_bytes = frame.cpu().numpy().tobytes()
+```
+
+The flat tensor holds Y, U, then V. Each sample occupies the low 10 bits of
+a little-endian 16-bit word (0–1023). Each chroma plane has half the luma
+width and height, rounded up. The pixel format determines the dtype for
+both planar YUV formats.
+
+Use `allow_high=True` to preserve the source precision. If NVDEC reduces a
+high-bit-depth source to 8 bits, `frames()` yields a `ValueError` for that
+frame. For 8-bit sources, sample values are multiplied by four. Higher
+precision samples are rounded to 10 bits. 4:4:4 chroma is averaged in 2×2 blocks.
+
 ### Screenshot (single frame extraction)
 
 ```python
@@ -148,8 +172,8 @@ or full range). Untagged streams are treated as limited range, with the
 matrix chosen by frame size as players do: BT.709 for HD (at least 1280 wide
 or more than 576 tall), BT.601 below that. Only the matrix and range are
 applied: HDR material is **not** tone-mapped, it comes out PQ/HLG encoded. Nominal white maps to exactly 255 (or 1.0 for
-float dtypes). `frames(torch.uint8, pixel_format='yuv420p')` skips color
-conversion and returns the planar YUV samples.
+float dtypes). Both `yuv420p` (8-bit) and `yuv420p10le` (10-bit) skip the
+RGB conversion and preserve the source color range.
 
 ### Rotation
 
@@ -220,7 +244,7 @@ to the track's stored size.
 - [x] Decoding
 - Color Conversion
   - Source Format: NV12, P016, YUV444, YUV444_16Bit
-  - Target Format: planar RGB (uint8 or float, CHW), planar YUV 4:2:0 (uint8)
+  - Target Format: planar RGB (uint8 or float, CHW), planar YUV 4:2:0 (8-bit or 10-bit)
   - Color Ranges: MPEG (limited), JPEG (full)
   - Color Space: BT.601, BT.709, BT.2020 NCL, SMPTE 240M, FCC
 - [x] Built-in cropping and scaling via NV decoder

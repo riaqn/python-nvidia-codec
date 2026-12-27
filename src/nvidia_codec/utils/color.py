@@ -83,48 +83,60 @@ def _fill_padding(image, rect, value, step=1):
         image[..., rect.bottom // step:, :].fill_(value)
 
 
-def to_yuv420p(surface: Surface, source_range=AVColorRange.MPEG):
-    """De-interleave/subsample a decoded surface into a contiguous planar I420
-    (yuv420p) uint8 CUDA tensor: Y (H·W) ++ U ++ V, where each chroma plane is
-    ceil(H/2)·ceil(W/2) samples.
+def to_yuv420p(surface: Surface, source_range=AVColorRange.MPEG, *, bit_depth=8):
+    """Return a contiguous 1D planar 4:2:0 CUDA tensor in Y, U, V order.
 
-    Unlike convert() — which applies the YUV→RGB color matrix — this does NO
-    color math, only plane layout: for semi-planar 4:2:0 (NV12 / P016) it
-    splits the interleaved chroma; for planar 4:4:4 it box-averages the
-    full-res chroma 2×2 down to 4:2:0. 16-bit surfaces are rounded to 8 bits.
-    Pass source_range for full-range black in letterbox padding.
-    Half the bytes of rgb24 and no matrix round-trip; an encoder consumes
-    yuv420p directly. Returns a 1D tensor, ready for
-    `.cpu().numpy().tobytes()`."""
+    Each chroma plane has ceil(H/2)·ceil(W/2) samples. For yuv420p10le
+    each sample occupies the low 10 bits of a uint16. Preserve the source
+    range and use source_range to set the black level of letterbox padding.
+    """
+    if bit_depth not in (8, 10):
+        raise ValueError("bit_depth must be 8 or 10")
     fmt = surface.format
+    # NVDEC stores samples in the high bits of each surface element.
+    shift = (16 if fmt in _16BIT else 8) - bit_depth
+    if shift < 0 and _source_depth(surface) > 8:
+        raise ValueError("NVDEC reduced the source to 8 bits. For yuv420p10le, "
+                         "use allow_high=True on a GPU with 16-bit surface support.")
     Y, U, V = _planes(surface)
+    dtype = torch.uint16 if bit_depth == 10 else torch.uint8
+    scale = 1 << (bit_depth - 8)
+    peak = (1 << bit_depth) - 1
 
-    def _to8(p):                     # 16-bit MSB-aligned → 8-bit, rounded
-        return ((p.to(torch.int32) + 128) >> 8).clamp_(max=255).to(torch.uint8)
+    def quantize(p):
+        if shift == 0:
+            return p
+        p = p.to(torch.int32)  # uint16 shifts are unavailable on CUDA
+        if shift > 0:
+            p.add_(1 << (shift - 1)).bitwise_right_shift_(shift).clamp_(max=peak)
+        else:
+            p.mul_(scale)
+        return p.to(dtype)
 
     if fmt in _PLANAR:
-        def _sub(c):                 # (H, W) → (ceil(H/2), ceil(W/2)) box-average
+        # Average 4:4:4 chroma before rounding, including partial edge blocks.
+        def subsample(c):
             c = c.to(torch.float32)
-            if fmt in _16BIT:
-                c = c / 256
+            if shift:
+                c.mul_(2.0 ** -shift)
             c = F.avg_pool2d(c[None, None], 2, ceil_mode=True, count_include_pad=False)[0, 0]
-            return c.round().clamp_(0, 255).to(torch.uint8)
-        U, V = _sub(U), _sub(V)
-        if fmt in _16BIT:
-            Y = _to8(Y)
-    elif fmt in _16BIT:
-        Y, U, V = _to8(Y), _to8(U), _to8(V)
+            return c.round_().clamp_(0, peak).to(dtype)
+        U, V = subsample(U), subsample(V)
+    else:
+        U, V = quantize(U), quantize(V)
+    Y = quantize(Y)
     # reshape(-1) copies the (pitch-strided) planes to contiguous.
     flat = torch.cat([Y.reshape(-1), U.reshape(-1), V.reshape(-1)])
     rect = surface.decoder.decode_create_info.target_rect
     if rect.left or rect.top or rect.right < surface.width or rect.bottom < surface.height:
-        _fill_padding(flat[:Y.numel()].view_as(Y), rect, 0 if source_range == AVColorRange.JPEG else 16)
-        _fill_padding(flat[Y.numel():].view(2, *U.shape), rect, 128, step=2)
+        black = 0 if source_range == AVColorRange.JPEG else 16 * scale
+        _fill_padding(flat[:Y.numel()].view_as(Y), rect, black)
+        _fill_padding(flat[Y.numel():].view(2, *U.shape), rect, 128 * scale, step=2)
     return flat
 
 
 def rotate_yuv420p(flat, width, height, quarter_turns):
-    """Rotate a planar I420 buffer from to_yuv420p() counter-clockwise by
+    """Rotate a planar 4:2:0 buffer from to_yuv420p() counter-clockwise by
     quarter_turns * 90 degrees. `width` / `height` describe the input; an odd
     number of turns yields a height x width picture."""
     cw, ch = (width + 1) // 2, (height + 1) // 2

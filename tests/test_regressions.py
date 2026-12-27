@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 
-from nvidia_codec import NoFrameError
+from nvidia_codec import CodecNotSupportedError, NoFrameError
 from nvidia_codec.core.cuviddec import cudaVideoSurfaceFormat
 from nvidia_codec.ffmpeg.include.libavutil import AVColorRange, AVColorSpace
 from nvidia_codec.utils import AudioTrack, Decoder, Player, VideoTrack, parse
@@ -285,6 +285,7 @@ def test_odd_frame_size_is_sample_exact(media):
     with Player(clip) as p:
         assert (p.width, p.height) == (321, 241)
         _, yuv = next(iter(p.frames(torch.uint8, pixel_format="yuv420p")))
+        _, high = next(p.frames(torch.uint16, start=timedelta(0), pixel_format="yuv420p10le"))
         assert (p.target_width, p.target_height) == (321, 241)
         assert (p.surface_width, p.surface_height) == (322, 242)
         _, rgb = next(iter(p.frames(torch.uint8, start=timedelta(0))))
@@ -293,6 +294,66 @@ def test_odd_frame_size_is_sample_exact(media):
     assert n == 75
     ref = _ffmpeg_raw(clip, "yuv420p")
     assert yuv.shape == ref.shape and bool((yuv.cpu().numpy() == ref).all())
+    np.testing.assert_array_equal(high.cpu().numpy(), ref.astype(np.uint16) * 4)
+
+
+@pytest.mark.parametrize("depth, angle", [(10, 0), (10, 90), (12, 0)])
+def test_yuv420p10le_sample_values(media, tmp_path, depth, angle):
+    """Exercise both low bits, separate chroma planes and a nontrivial pitch."""
+    w, h = 318, 186
+    raw = tmp_path / "samples.yuv"
+    fmt = f"yuv420p{depth}le"
+    if depth == 12 and _has_encoder("libx265"):
+        info = subprocess.check_output(["ffmpeg", "-v", "error", "-h", "encoder=libx265"], timeout=30)
+        if fmt.encode() not in info:
+            pytest.skip("libx265 lacks 12-bit encoding")
+    values = np.arange(w * h * 3 // 2, dtype=np.uint32) % (1 << depth)
+    values.astype("<u2").tofile(raw)
+    clip = media(f"lossless{depth}.mp4", "-c:v", "libx265", "-x265-params",
+                 "lossless=1:log-level=error:pools=1", needs="libx265",
+                 inputs=["-f", "rawvideo", "-pix_fmt", fmt, "-s", f"{w}x{h}", "-i", str(raw)])
+    if angle:
+        clip = media("rotated10.mp4", "-c", "copy", inputs=["-display_rotation", str(angle), "-i", clip])
+    try:
+        with Player(clip, allow_high=True, autorotate=True) as p:
+            _, frame = next(p.frames(torch.uint16, pixel_format="yuv420p10le"))
+    except CodecNotSupportedError:
+        pytest.skip(f"GPU lacks HEVC {fmt} decoding")
+    assert frame.is_cuda and frame.dtype == torch.uint16 and frame.is_contiguous()
+    assert frame.shape == (values.size,)
+    ref = _ffmpeg_raw(clip, fmt).view("<u2")
+    if not angle:
+        np.testing.assert_array_equal(ref, values)
+    if depth == 12:
+        ref = np.minimum((ref + 2) >> 2, 1023)
+    np.testing.assert_array_equal(frame.cpu().numpy(), ref)
+
+
+def test_yuv420p10le_rejects_lost_precision(media):
+    clip = media("downconverted.mp4", "-pix_fmt", "yuv420p10le", "-c:v", "libx265",
+                 "-x265-params", "log-level=error:pools=1", "-frames:v", "1", needs="libx265")
+    with Player(clip, allow_high=False) as p:
+        _, error = next(p.frames(torch.uint16, pixel_format="yuv420p10le"))
+        if p.surface_format != cudaVideoSurfaceFormat.NV12:
+            pytest.skip("GPU retained high precision")
+    assert isinstance(error, ValueError) and "allow_high=True" in str(error)
+
+
+def test_yuv420p10le_subsamples_444_before_rounding(media):
+    clip = media("chroma10.mp4", "-pix_fmt", "yuv444p10le", "-c:v", "libx265",
+                 "-x265-params", "log-level=error:pools=1", "-frames:v", "1", needs="libx265")
+    try:
+        with Player(clip, allow_high=True) as p:
+            _, frame = next(p.frames(torch.uint16, pixel_format="yuv420p10le"))
+    except CodecNotSupportedError:
+        pytest.skip("GPU lacks HEVC 4:4:4 decoding")
+    y, u, v = _ffmpeg_raw(clip, "yuv444p10le").view("<u2").reshape(3, H, W)
+
+    def average(c):
+        return c.reshape(H // 2, 2, W // 2, 2).mean(axis=(1, 3)).round().ravel()
+
+    expected = np.concatenate((y.ravel(), average(u), average(v)))
+    np.testing.assert_array_equal(frame.cpu().numpy(), expected)
 
 
 def test_odd_target_size(media):
@@ -318,6 +379,8 @@ def test_10bit_av1_decodes(media):
     _, yuv = next(iter(p.frames(torch.uint8, start=timedelta(0), pixel_format="yuv420p")))
     ref = _ffmpeg_raw(clip, "yuv420p").astype(int)
     assert np.abs(yuv.cpu().numpy().astype(int) - ref).max() <= 1
+    _, high = next(p.frames(torch.uint16, start=timedelta(0), pixel_format="yuv420p10le"))
+    np.testing.assert_array_equal(high.cpu().numpy(), _ffmpeg_raw(clip, "yuv420p10le").view("<u2"))
 
 
 # ---- timestamps ------------------------------------------------------------

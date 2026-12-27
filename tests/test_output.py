@@ -187,11 +187,16 @@ def test_10bit_padding_is_neutral(player, tmp_path, level, black):
     try:
         rgb = frame("rgb")
         flat = frame("yuv420p")
+        high = frame("yuv420p10le")
     except CodecNotSupportedError:
         pytest.skip("GPU lacks 10-bit HEVC decoding")
     y = flat[:320 * 240].view(240, 320)
     uv = flat[320 * 240:].view(2, 120, 160)
-    for image, border, expected in ((rgb, 4, 0), (y, 4, black), (uv, 2, 128)):
+    assert high.dtype == torch.uint16
+    y10 = high[:320 * 240].view(240, 320)
+    uv10 = high[320 * 240:].view(2, 120, 160)
+    for image, border, expected in ((rgb, 4, 0), (y, 4, black), (uv, 2, 128),
+                                    (y10, 4, black * 4), (uv10, 2, 512)):
         assert (image[..., :border] == expected).all()
         assert (image[..., -border:] == expected).all()
         assert (image[..., :border, :] == expected).all()
