@@ -69,7 +69,21 @@ def _source_depth(surface: Surface):
     return surface.decoder.video_format.bit_depth_luma_minus8 + 8
 
 
-def to_yuv420p(surface : Surface):
+def _fill_padding(image, rect, value, step=1):
+    """Set padding on owned output only. P016 hardware padding can round
+    to 129 instead of neutral 128, and full range needs a black level of 0."""
+    h, w = image.shape[-2:]
+    if rect.left:
+        image[..., :rect.left // step].fill_(value)
+    if rect.right // step < w:
+        image[..., rect.right // step:].fill_(value)
+    if rect.top:
+        image[..., :rect.top // step, :].fill_(value)
+    if rect.bottom // step < h:
+        image[..., rect.bottom // step:, :].fill_(value)
+
+
+def to_yuv420p(surface: Surface, source_range=AVColorRange.MPEG):
     """De-interleave/subsample a decoded surface into a contiguous planar I420
     (yuv420p) uint8 CUDA tensor: Y (H·W) ++ U ++ V, where each chroma plane is
     ceil(H/2)·ceil(W/2) samples.
@@ -78,6 +92,7 @@ def to_yuv420p(surface : Surface):
     color math, only plane layout: for semi-planar 4:2:0 (NV12 / P016) it
     splits the interleaved chroma; for planar 4:4:4 it box-averages the
     full-res chroma 2×2 down to 4:2:0. 16-bit surfaces are rounded to 8 bits.
+    Pass source_range for full-range black in letterbox padding.
     Half the bytes of rgb24 and no matrix round-trip; an encoder consumes
     yuv420p directly. Returns a 1D tensor, ready for
     `.cpu().numpy().tobytes()`."""
@@ -100,7 +115,12 @@ def to_yuv420p(surface : Surface):
     elif fmt in _16BIT:
         Y, U, V = _to8(Y), _to8(U), _to8(V)
     # reshape(-1) copies the (pitch-strided) planes to contiguous.
-    return torch.cat([Y.reshape(-1), U.reshape(-1), V.reshape(-1)])
+    flat = torch.cat([Y.reshape(-1), U.reshape(-1), V.reshape(-1)])
+    rect = surface.decoder.decode_create_info.target_rect
+    if rect.left or rect.top or rect.right < surface.width or rect.bottom < surface.height:
+        _fill_padding(flat[:Y.numel()].view_as(Y), rect, 0 if source_range == AVColorRange.JPEG else 16)
+        _fill_padding(flat[Y.numel():].view(2, *U.shape), rect, 128, step=2)
+    return flat
 
 
 def rotate_yuv420p(flat, width, height, quarter_turns):
@@ -187,6 +207,7 @@ def convert(surface : Surface,
         y + (2 * (1 - kb)) * u,
     ))
 
+    _fill_padding(rgb, surface.decoder.decode_create_info.target_rect, 0)
     if target_dtype == torch.uint8:
         return rgb.mul_(255).round_().clamp_(0, 255).to(torch.uint8)
     return rgb.clamp_(0, 1).to(target_dtype)

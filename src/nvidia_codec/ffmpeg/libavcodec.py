@@ -5,7 +5,7 @@ from .include.libavcodec  import *
 
 from errno import EAGAIN
 
-import  logging
+import logging
 log = logging.getLogger(__name__)
 
 # Pin the ABI major: enum values + struct layouts in include/libavcodec.py
@@ -68,6 +68,8 @@ class BSFContext:
 
         def failed(e):
             nonlocal errors
+            if e.errnum != AVERROR_INVALIDDATA:
+                raise e
             errors += 1
             if errors > self.MAX_CONSECUTIVE_ERRORS:
                 raise e
@@ -77,21 +79,21 @@ class BSFContext:
         while True:
             while True:
                 try:
-                    self.receive_packet(pkt_out)# we still own it
+                    self.receive_packet(pkt_out)
                 except AVException as e:
                     if e.errnum == AVERROR_EOF:
                         # no more to see here
                         # probably as a result of a previous EOS we sent
                         log.debug('bsf signal EOF')
                         return
-                    elif e.errnum == AVERROR(EAGAIN):    
+                    elif e.errnum == AVERROR(EAGAIN):
                         # need input, break
                         break
                     else:
                         failed(e)
                         break
                 errors = 0
-                yield pkt_out 
+                yield pkt_out
                 if reuse:
                     pkt_out.unref()
                 else:

@@ -3,12 +3,14 @@
 # not pyav
 
 from ctypes import *
+import os
 import threading
 
 from .include.libavutil import *
 from .include.libavcodec import *
 from .include.libavformat import *
 from .libavcodec import Packet
+from .libavutil import lib as avutil
 
 from .common import AVException, check
 
@@ -40,12 +42,24 @@ class FormatContext:
     into libavformat therefore goes through `self._lock`.
     """
 
-    def __init__(self, url: str):
+    def __init__(self, url: str | bytes | os.PathLike):
         self._lock = threading.RLock()
+        path = os.fsencode(url)
+        if b"\x00" in path:
+            raise ValueError("embedded null byte in input path")
         ptr = POINTER(AVFormatContext)()
-        url = c_char_p(url.encode("utf-8"))
-        check(lib.avformat_open_input(byref(ptr), url, None, None))
+        check(lib.avformat_open_input(byref(ptr), c_char_p(path), None, None))
         self.av = ptr.contents
+        # Reconstruct presentation times for reordered AVI and sparse
+        # MPEG-PS from adjacent packets. Do this before the first read.
+        self._reordered_avi = set()
+        if self.format_name == "avi":
+            self.probe()
+            self._reordered_avi = {
+                s.index for s in self.streams if s.codecpar.contents.video_delay
+            }
+        if self.format_name == "mpeg" or self._reordered_avi:
+            check(avutil.av_opt_set(byref(self.av), b"fflags", b"+genpts", 0))
 
     def __del__(self):
         if lib is not None and hasattr(self, "av"):   # lib is None once the module is torn down at exit
@@ -76,6 +90,16 @@ class FormatContext:
                     raise
 
             if pkt.av.stream_index == stream.index:
+                if stream.index in self._reordered_avi and pkt.av.pts != AV_NOPTS_VALUE:
+                    # genpts yields the next display slot, including a final
+                    # synthetic timestamp one tick past the last packet. AVI
+                    # can use multiple, irregular ticks per frame. Move back
+                    # one *indexed picture* to preserve the stream timeline.
+                    backward_any = 1 | 4  # AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY
+                    with self._lock:
+                        entry = self.index_get_entry_from_timestamp(stream, pkt.av.pts - 1, backward_any)
+                        if entry is not None:
+                            pkt.av.pts = entry.timestamp
                 log.debug(f"demuxed dts={pkt.av.dts} pts={pkt.av.pts}")
                 yield pkt  # ownership transferred outside
 

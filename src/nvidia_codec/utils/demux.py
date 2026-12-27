@@ -19,9 +19,25 @@ from ..ffmpeg.include.libavutil import (
     AVColorSpace,
 )
 from ..ffmpeg.libavutil import dict_get, display_rotation
+from ._extradata import _annex_b_nals, _av1_config, _hevc_profile_tier_level
 
 
-class VideoTrack:
+class _Track:
+    def __init__(self, fc, stream):
+        self.fc = fc
+        self.stream = stream
+        self.index = stream.index
+        self.codec_id = AVCodecID(stream.codecpar.contents.codec_id.value)  # detached copy
+
+    @functools.cached_property
+    def bit_rate(self):
+        cp = self.stream.codecpar.contents
+        if cp.bit_rate == 0:
+            self.fc.probe()
+        return cp.bit_rate
+
+
+class VideoTrack(_Track):
     """Metadata for a single video track in a container. No GPU needed.
 
     Attributes:
@@ -43,8 +59,7 @@ class VideoTrack:
             no timestamps (the decoder synthesizes them from the frame rate,
             and can only seek by decoding from the start).
         rotation: Display rotation in degrees (as ffprobe reports it), 0 if none.
-            Decoded frames are NOT rotated; apply it yourself if you need
-            upright output (phone footage is commonly stored sideways).
+            Set autorotate=True on the decoder to apply quarter turns.
 
     ctypes struct fields of enum type are live VIEWS into libavformat's memory,
     so everything kept here is either copied out (codec_id) or read on demand
@@ -52,12 +67,7 @@ class VideoTrack:
     """
 
     def __init__(self, fc, stream):
-        self.fc = fc
-        self.stream = stream
-        self.index = stream.index
-        cp = stream.codecpar.contents
-        self.codec_id = AVCodecID(cp.codec_id.value)   # detached copy
-        self.bit_rate = cp.bit_rate
+        super().__init__(fc, stream)
 
         # Time base
         self._time_base = Fraction(stream.time_base.num, stream.time_base.den)
@@ -84,7 +94,6 @@ class VideoTrack:
                 # bitstream's frame rate instead, starting from 0.
                 self._start_time = 0
                 self.timestamped = False
-
 
     @functools.cached_property
     def _color_space(self):
@@ -175,12 +184,9 @@ class VideoTrack:
                 if ed[0] == 1:
                     # AVCDecoderConfigurationRecord: version=1, profile, compat, level
                     return f"avc1.{ed[1]:02x}{ed[2]:02x}{ed[3]:02x}"
-                # Annexb format (e.g. TS files): find SPS NAL (type 0x67)
-                for i in range(len(ed) - 4):
-                    if ed[i : i + 3] == b"\x00\x00\x01" and (ed[i + 3] & 0x1F) == 7:
-                        sps = i + 4
-                        if sps + 2 < len(ed):
-                            return f"avc1.{ed[sps]:02x}{ed[sps+1]:02x}{ed[sps+2]:02x}"
+                for nal in _annex_b_nals(ed):
+                    if len(nal) >= 4 and (nal[0] & 0x1F) == 7:  # SPS
+                        return f"avc1.{nal[1:4].hex()}"
             # Fallback: M2TS / MPEG-TS keep SPS/PPS in-band so codecpar.
             # extradata stays empty. After probe(), cp.profile == SPS
             # profile_idc and cp.level == level_idc directly. constraint_
@@ -190,17 +196,19 @@ class VideoTrack:
             if cp.profile > 0 and cp.level > 0:
                 return f"avc1.{cp.profile:02x}00{cp.level:02x}"
         if self.codec_id == AVCodecID.HEVC:
-            if ed and len(ed) >= 13:
-                profile_space = ["", "A", "B", "C"][(ed[1] >> 6) & 0x3]
-                tier = "H" if (ed[1] >> 5) & 0x1 else "L"
-                profile_idc = ed[1] & 0x1F
-                level_idc = ed[12]
+            tag = "hvc1" if cp.codec_tag == int.from_bytes(b"hvc1", "little") else "hev1"
+            ptl = _hevc_profile_tier_level(ed) if ed else None
+            if ptl and ptl[11]:
+                profile_space = ("", "A", "B", "C")[ptl[0] >> 6]
+                tier = "H" if ptl[0] & 0x20 else "L"
+                profile_idc = ptl[0] & 0x1F
+                level_idc = ptl[11]
                 # ISO/IEC 14496-15 E.3: the 32 general_profile_compatibility
                 # flags in REVERSE bit order as hex, then the six constraint
                 # bytes as hex with trailing zero bytes dropped.
-                compat = int(f"{int.from_bytes(ed[2:6], 'big'):032b}"[::-1], 2)
-                constraints = bytes(ed[6:12]).rstrip(b"\x00")
-                return (f"hev1.{profile_space}{profile_idc}.{compat:X}.{tier}{level_idc}"
+                compat = int(f"{int.from_bytes(ptl[1:5], 'big'):032b}"[::-1], 2)
+                constraints = ptl[5:11].rstrip(b"\x00")
+                return (f"{tag}.{profile_space}{profile_idc}.{compat:X}.{tier}{level_idc}"
                         + "".join(f".{b:02X}" for b in constraints))
             # Same M2TS fallback. cp.profile == general_profile_idc;
             # cp.level == general_level_idc (×30 of human-readable). We
@@ -209,9 +217,9 @@ class VideoTrack:
             # otherwise just the profile's own bit) — true for essentially
             # all consumer HEVC. Constraint bytes need the raw SPS: omitted.
             self.fc.probe()
-            if cp.profile > 0 and cp.level > 0:
+            if 0 < cp.profile <= 31 and 0 < cp.level <= 255:
                 compat = 6 if cp.profile == 1 else 1 << cp.profile
-                return f"hev1.{cp.profile}.{compat:X}.L{cp.level}"
+                return f"{tag}.{cp.profile}.{compat:X}.L{cp.level}"
         if self.codec_id == AVCodecID.VP9:
             # vp09.<profile>.<level>.<bitDepth>. Profiles 0/1 are 8-bit; 2/3
             # are high bit depth (10 assumed; 12 is not distinguishable from
@@ -220,16 +228,11 @@ class VideoTrack:
                 self.fc.probe()
             profile = cp.profile if 0 <= cp.profile <= 3 else 0
             return f"vp09.{profile:02d}.10.{8 if profile < 2 else 10:02d}"
-        if self.codec_id == AVCodecID.AV1 and ed and len(ed) >= 4:
-            # av1C: byte1 = seq_profile(3) seq_level_idx_0(5);
-            # byte2 = seq_tier_0(1) high_bitdepth(1) twelve_bit(1) ...
-            profile = (ed[1] >> 5) & 0x7
-            level = ed[1] & 0x1F
-            tier = (ed[2] >> 7) & 0x1
-            high_bitdepth = (ed[2] >> 6) & 0x1
-            twelve_bit = (ed[2] >> 5) & 0x1
-            bit_depth = (12 if twelve_bit else 10) if high_bitdepth else 8
-            return f'av01.{profile}.{level:02d}{"H" if tier else "M"}.{bit_depth:02d}'
+        if self.codec_id == AVCodecID.AV1 and ed:
+            config = _av1_config(ed)
+            if config:
+                profile, level, tier, depth = config
+                return f'av01.{profile}.{level:02d}{"H" if tier else "M"}.{depth:02d}'
         if self.codec_id == AVCodecID.MPEG4:
             return "mp4v.20.9"
         if self.codec_id == AVCodecID.MPEG2:
@@ -280,9 +283,17 @@ class VideoTrack:
         for key in ("DURATION", "DURATION-eng"):
             tag = dict_get(self.stream.metadata, key)
             if tag:
-                h, m, s = tag.split(":")
-                td = timedelta(hours=int(h), minutes=int(m), seconds=float(s))
-                return int(td.total_seconds() / tb)
+                try:
+                    h, m, s = tag.split(":")
+                    d = round((int(h) * 3600 + int(m) * 60 + float(s)) / tb)
+                except (ValueError, OverflowError):
+                    continue
+                # FFmpeg's Matroska muxer writes the track's end timestamp
+                # here, including any initial delay before the first frame.
+                if "matroska" in self.fc.format_name:
+                    d -= self._start_time
+                if d > 0:
+                    return d
         d = self.fc.av.duration
         if d > 0:
             return int(d / AV_TIME_BASE / tb)
@@ -332,7 +343,7 @@ class VideoTrack:
         )
 
 
-class AudioTrack:
+class AudioTrack(_Track):
     """Metadata for a single audio track in a container.
 
     Attributes:
@@ -345,14 +356,6 @@ class AudioTrack:
         sample_rate: Sample rate in Hz.
         bit_rate: Stream bitrate.
     """
-
-    def __init__(self, fc, stream):
-        self.fc = fc
-        self.stream = stream
-        self.index = stream.index
-        cp = stream.codecpar.contents
-        self.codec_id = AVCodecID(cp.codec_id.value)   # detached copy
-        self.bit_rate = cp.bit_rate
 
     @functools.cached_property
     def sample_rate(self):

@@ -29,24 +29,40 @@ pip install -e .
 
 ## Usage
 
+### Inspect tracks without a GPU
+
+`parse()` accepts a path or URL. Metadata inspection loads the FFmpeg
+libraries and works without a CUDA driver. Importing `Player` or `Decoder`
+loads the GPU bindings.
+
+```python
+from pathlib import Path
+from nvidia_codec.utils import VideoTrack, parse
+
+for track in parse(Path("clip.mp4")):
+    if isinstance(track, VideoTrack) and not track.attached_pic:
+        print(track.index, track.width, track.height, track.duration)
+```
+
 ### Decode all frames
 
 ```python
 from nvidia_codec.utils import Player
 import torch
 
-# Simplest: decode at native resolution
-player = Player('/path/to/video.mp4')
-
-for timestamp, frame in player.frames(torch.uint8):
-    # frame is a torch tensor on GPU (CHW format)
-    print(f'{timestamp}: {frame.shape}')
+with Player('/path/to/video.mp4') as player:
+    for pts, frame in player.frames(torch.uint8):
+        if isinstance(frame, Exception):
+            raise frame
+        print(player.track.pts2time(pts), frame.shape)  # CUDA tensor in CHW format
 ```
 
 `frames()` without `start` continues from the demuxer's current position; it
 only begins at the first frame on a freshly opened player. After a
 `screenshot()` or a previous `frames()` pass, pass `start=timedelta(0)` to
-decode from the beginning again.
+decode from the beginning again. To return to an exact frame, pass its
+integer presentation timestamp as `start_pts`. This avoids rounding to
+the nearest microsecond when converting to a `timedelta`.
 
 ### Screenshot (single frame extraction)
 
@@ -65,9 +81,19 @@ with Player('/path/to/video.mp4') as player:
     timestamp, frame = player.screenshot(timedelta(seconds=10), torch.uint8, accurate=True)
 ```
 
+### Sample a video
+
+`screenshots(dtype, max_interval)` starts at the first visible frame. It
+returns triples of display time, frame or conversion exception, and an
+optional keyframe index time. To resume at that keyframe, convert its
+index time back to track units with `track.time2pts(kts)` and pass
+`start_kts`. The interval must be positive. Each gap is bounded by the
+requested interval unless adjacent source frames are farther apart.
+Sampling faster than the frame rate returns each available frame once.
+
 ### Advanced: crop, scale, and letterbox in hardware
 
-All post-processing is done by the NVDEC hardware during decoding — no extra GPU passes needed.
+NVDEC crops and scales the stored frame before color conversion and rotation.
 
 ```python
 from nvidia_codec.utils import Player
@@ -87,6 +113,18 @@ for timestamp, frame in player.frames(torch.float32):
     # frame is [3, 384, 384] with letterboxing
     process(frame)
 ```
+
+Use integer dimensions and nonempty rectangles inside the input or output
+frame. NVDEC rounds some misaligned rectangles silently, so the decoder
+raises `ValueError` for unsupported coordinates.
+
+- The crop origin in the coded frame must have an even top and an even left.
+  For 4:4:4 or greater than 8-bit input, the left must be a multiple of four.
+  The origin includes any crop specified by the stream itself.
+- When a target rectangle leaves horizontal padding, both horizontal edges
+  must be multiples of four for 8-bit surfaces or two for 16-bit surfaces.
+  With vertical padding, both vertical edges must be even.
+- Full-width and full-height output can still have odd dimensions.
 
 ## Supported Codecs
 
@@ -147,25 +185,28 @@ to the track's stored size.
   `frames()`, `screenshots()` or `screenshot()` call at a time. Starting
   another one, or calling `free()` / leaving the `with` block, cancels the
   one in progress: its generator simply ends. Use separate instances (from
-  any threads) for concurrent decodes of the same or different files.
+  any threads) for concurrent decodes. Tracks from one `parse()` call
+  share a demuxer and file position. Open a new `Player` or call `parse()`
+  separately for each independent consumer. Closing a decoder frees NVDEC
+  resources. The input stays open while its tracks are referenced.
 - **Mid-stream format changes change the frame size.** When a stream
   switches resolution, chroma format or bit depth, the decoder is recreated
   and later frames have the new size, so tensors from one `frames()` pass may
   differ in shape. Pass a fixed `target_size` if you need them uniform. A
   change of codec is not supported.
-- **Damaged packets are dropped**, not fatal: decoding continues at the next
-  decodable frame.
+- **Damaged packets.** The bitstream filter drops individual invalid
+  packets. Repeated failures or other FFmpeg errors can stop decoding.
 - **Timestamp-less elementary streams** (e.g. raw Annex-B `.h264`/`.hevc`)
   carry no pts. Timestamps are synthesized by counting frames at the
   bitstream's frame rate from 0, the duration is unknown, and every seek
   decodes from the start of the file. Mux into a container for anything long.
-- **AVI and other DTS-only containers** have no presentation timestamps;
-  frames come out evenly spaced but may be labelled one reorder delay early,
-  and with B-frames the frames right around a keyframe can come out damaged
-  after a seek.
-- **MPEG-PS / VOB** stamps only some frames. Sequential decoding is exact;
-  after a seek, frames near an unstamped keyframe can be labelled a few
-  frames off. MP4, MKV/WebM and MPEG-TS are frame-exact.
+- **AVI and MPEG-PS timestamps.** FFmpeg reconstructs missing presentation
+  timestamps for reordered AVI and sparse MPEG-PS/VOB streams. Indexed
+  AVI files retain their original frame spacing, including when a frame
+  spans multiple clock ticks. H.264 and HEVC in AVI can require decoding
+  from a much earlier IDR frame when the stream uses open GOPs.
+  Seeking in MPEG-PS may require reading earlier packets to recover intact
+  timestamps. Damaged streams or discontinuous clocks can still be inexact.
 - **FFmpeg's log is redirected process-wide** on import. Instead of going to
   stderr, FFmpeg's warnings and errors become records of the Python logger
   `nvidia_codec.ffmpeg`. As with any library logger nothing is printed unless

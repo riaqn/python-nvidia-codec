@@ -5,12 +5,9 @@ import platform
 import threading
 
 from .include.libavutil import AVDictionaryEntry
-from ..core.cuda import load_library
 
-# ffmpeg 9: libavutil 61 (alongside libavcodec/libavformat 63). The versioned
-# name comes first — the bare .so symlink only ships with -dev packages and
-# may point at a different major.
-lib = load_library("libavutil.so.61", "libavutil.so")
+# Pin the FFmpeg 9 ABI alongside libavcodec and libavformat.
+lib = cdll.LoadLibrary("libavutil.so.61")
 
 lib.av_dict_get.restype = POINTER(AVDictionaryEntry)
 lib.av_dict_get.argtypes = [c_void_p, c_char_p, c_void_p, c_int]
@@ -82,9 +79,13 @@ def _on_log(ptr, level, fmt, vl):
             return
         buf = create_string_buffer(1024)
         with _state_lock:
-            lib.av_log_format_line2(ptr, level, fmt, vl, buf, len(buf), byref(_print_prefix))
+            length = lib.av_log_format_line2(ptr, level, fmt, vl, buf, len(buf), byref(_print_prefix))
             text = _partial + buf.value.decode("utf-8", "replace")
-            if not text.endswith("\n"):
+            # A truncated line may have lost its final newline. Do not
+            # keep appending the following records to it indefinitely.
+            if length >= len(buf):
+                text += "…"
+            elif not text.endswith("\n") and len(text) < 4096:
                 _partial = text
                 return
             _partial = ""

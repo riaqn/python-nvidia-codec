@@ -119,7 +119,7 @@ def test_new_operation_cancels_the_suspended_one(media):
         assert sum(1 for _ in p.frames(torch.uint8, start=timedelta(0))) == 75
 
 
-def test_closing_screenshots_early_releases_slot_locks(media):
+def test_closing_screenshots_early_stops_worker(media):
     """With VP8/VP9 (displayed in the same packet as decoded) the producer could
     take a slot lock and then fail to enqueue on the shut-down queue; the lock
     stayed held and the next decode into that slot hung forever."""
@@ -129,10 +129,10 @@ def test_closing_screenshots_early_releases_slot_locks(media):
     for _ in range(4):
         p = Player(clip)
         for i, _ in enumerate(p.screenshots(torch.uint8, timedelta(seconds=0.5))):
-            time.sleep(0.2)                     # slow consumer: producer blocks on a slot
+            time.sleep(0.2)                     # slow consumer: producer blocks on the queue
             if i == 1:
                 break
-        assert not any(l.locked() for l in p._slot_locks)
+        assert p._worker is None
         n = sum(1 for _ in p.frames(torch.uint8, start=timedelta(0), end=timedelta(seconds=2)))
         assert n == 51
 
@@ -499,6 +499,8 @@ def test_ts_seek_does_not_decode_from_the_start(media, monkeypatch):
     ("ts", ("-c:v", "libx264", "-g", "25", "-bf", "3", "-x264-params", "open-gop=1")),
     ("ts", ("-c:v", "mpeg2video", "-g", "12", "-bf", "2")),
     ("mkv", ("-c:v", "mpeg2video", "-g", "12", "-bf", "2")),
+    ("mpg", ("-c:v", "mpeg2video", "-g", "12", "-bf", "2")),
+    ("avi", ("-c:v", "mpeg4", "-g", "12", "-bf", "2")),
 ])
 def test_every_frame_is_reachable_and_genuine_after_a_seek(media, container, codec_args):
     """For each frame: a fast screenshot, an accurate one and frames(start=)
@@ -584,3 +586,286 @@ def test_importing_does_not_initialise_cuda():
     code = ("import nvidia_codec.utils, nvidia_codec.core.cuda as c, torch;"
             "assert not c._initialized and not c._primary; assert not torch.cuda.is_initialized()")
     subprocess.run([os.sys.executable, "-c", code], check=True, timeout=120)
+
+
+def test_cached_screenshot_after_close(media):
+    with Player(_h264(media)) as p:
+        t, _ = p.screenshot(timedelta(seconds=1), torch.uint8, accurate=True)
+    with pytest.raises(RuntimeError, match="freed"):
+        p.screenshot(t, torch.uint8, accurate=True)
+    with pytest.raises(RuntimeError, match="freed"):
+        next(p.screenshots(torch.uint8, timedelta(seconds=1)))
+
+
+@pytest.mark.parametrize("method", ["frames", "screenshots"])
+def test_worker_propagates_base_exception(media, method):
+    class Cancelled(BaseException):
+        pass
+
+    def cancel(h, w):
+        raise Cancelled()
+
+    with Player(_h264(media), target_size=cancel) as p:
+        frames = p.frames(torch.uint8) if method == "frames" else p.screenshots(torch.uint8, timedelta(seconds=1))
+        with pytest.raises(Cancelled):
+            next(frames)
+        assert p._worker is None
+
+
+def test_fast_screenshot_does_not_return_cached_non_keyframe(media):
+    with Player(_h264(media)) as p:
+        at = timedelta(seconds=1.4)
+        expected = p.screenshot(at, torch.uint8)
+        assert p.screenshot(at, torch.uint8, accurate=True)[0] == at
+        t, image = p.screenshot(at, torch.uint8)
+        assert t == expected[0] < at and torch.equal(image, expected[1])
+
+
+def test_edited_mp4_preroll_is_decoded_but_hidden(media):
+    base = _h264(media)
+    clip = media("trim.mp4", "-c", "copy", inputs=["-ss", "1.56", "-i", base])
+    with Player(base) as p:
+        expected = [frame for _, frame in p.frames(torch.uint8)][39:]
+    with Player(clip) as p:
+        frames = list(p.frames(torch.uint8))
+        assert [p.track.pts2time(pts) for pts, _ in frames] == [
+            timedelta(seconds=i / FPS) for i in range(len(expected))
+        ]
+        assert all(torch.equal(a, b) for (_, a), b in zip(frames, expected))
+        for t, image in (p.screenshot(timedelta(0), torch.uint8),
+                         next(p.screenshots(torch.uint8, timedelta(seconds=1)))[:2]):
+            assert t == timedelta(0) and torch.equal(image, expected[0])
+
+
+@pytest.mark.parametrize("extension", ["mp4", "ts", "avi", "mpg"])
+def test_sampling_uses_display_times(media, extension):
+    args = {"avi": ("mpeg4", "12"), "mpg": ("mpeg2video", "12")}
+    codec, gop = args.get(extension, ("libx264", "25"))
+    path = media(f"sampling.{extension}", "-c:v", codec, "-g", gop, "-bf", "2", needs=codec)
+    with Player(path) as p:
+        frames = {p.track.pts2time(pts): frame for pts, frame in p.frames(torch.uint8)}
+        assert len(frames) == 75 and min(frames) == timedelta(0)
+        for ms in (500, 10):
+            interval = timedelta(milliseconds=ms)
+            shots = list(p.screenshots(torch.uint8, interval))
+            times = [t for t, _, _ in shots]
+            assert times[0] == timedelta(0) and times[-1] >= max(frames) - interval
+            if ms == 10:
+                assert times == list(frames)
+            else:
+                assert all(timedelta(0) < b - a <= interval for a, b in zip(times, times[1:]))
+            assert all(torch.equal(image, frames[t]) for t, image, _ in shots)
+
+
+def test_invalid_sample_options(media):
+    with Player(_h264(media)) as p:
+        for interval in (timedelta(0), timedelta(seconds=-1)):
+            with pytest.raises(ValueError, match="max_interval"):
+                p.screenshots(torch.uint8, interval)
+        with pytest.raises(ValueError, match="dtype"):
+            p.screenshots(torch.int32, timedelta(seconds=1))
+        with pytest.raises(ValueError, match="dtype"):
+            p.screenshot(timedelta(0), None)
+        with pytest.raises(ValueError, match="start"):
+            p.frames(torch.uint8, start_pts=10, end_pts=9)
+
+
+def test_cross_stream_screenshots_do_not_reuse_busy_surface(media, monkeypatch):
+    slow, fast = torch.cuda.Stream(), torch.cuda.Stream()
+    a, b = timedelta(milliseconds=520), timedelta(milliseconds=480)
+    with Player(_h264(media)) as p:
+        _, expected_a = p.screenshot(a, torch.uint8, accurate=True)
+        _, expected_b = p.screenshot(b, torch.uint8, accurate=True)
+        real = decode_module.convert
+
+        def delayed(*args, **kwargs):
+            if torch.cuda.current_stream() == slow:
+                torch.cuda._sleep(50_000_000)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(decode_module, "convert", delayed)
+        with torch.cuda.stream(slow):
+            _, first = p.screenshot(a, torch.uint8, accurate=True)
+        with torch.cuda.stream(fast):
+            _, second = p.screenshot(b, torch.uint8, accurate=True)
+        torch.cuda.synchronize()
+        assert torch.equal(first, expected_a) and torch.equal(second, expected_b)
+
+
+def test_callback_cannot_destroy_active_parser(media):
+    def close(h, w):
+        p.free()
+
+    with Player(_h264(media), target_size=close) as p:
+        with pytest.raises(RuntimeError, match="re-enter"):
+            p.screenshot(timedelta(0), torch.uint8)
+
+
+def test_exception_does_not_keep_decoder_alive(media, monkeypatch):
+    import weakref
+
+    def fail(*args):
+        raise ValueError("failure")
+
+    def check(consumer, **options):
+        p = Player(_h264(media), **options)
+        ref = weakref.ref(p)
+        try:
+            consumer(p)
+        except ValueError as exc:
+            assert str(exc) == "failure"
+        else:
+            pytest.fail("missing exception")
+        del p
+        assert ref() is None
+
+    check(lambda p: next(p.frames(torch.uint8)), target_size=fail)
+    check(lambda p: next(p.screenshots(torch.uint8, timedelta(seconds=1))), target_size=fail)
+    monkeypatch.setattr(decode_module, "convert", fail)
+    check(lambda p: p.screenshot(timedelta(0), torch.uint8))
+    check(lambda p: p.screenshot(timedelta(milliseconds=500), torch.uint8, accurate=True))
+
+
+def test_short_gop_can_resume_from_reported_keyframe(media):
+    path = media("intra.mp4", "-c:v", "libx264", "-g", "1", needs="libx264")
+    interval = timedelta(milliseconds=490)
+    with Player(path) as p:
+        shots = list(p.screenshots(torch.uint8, interval))
+        t, image, kts = shots[1]
+        assert kts is not None
+        resumed = list(p.screenshots(torch.uint8, interval, start_kts=p.track.time2pts(kts)))
+        assert resumed[0][0] == t and torch.equal(resumed[0][1], image)
+        assert [x for x, _, _ in resumed] == [x for x, _, _ in shots[1:]]
+
+
+def test_open_gop_does_not_expose_damaged_leading_pictures(media):
+    path = media("open.mp4", "-threads", "2", "-g", "25", "-c:v", "libx264", "-sc_threshold", "0",
+                 "-x264-params", "open-gop=1", needs="libx264", src="testsrc2=size=192x128:rate=25:duration=6")
+    with Player(path) as p:
+        ref = {p.track.pts2time(pts): f for pts, f in p.frames(torch.uint8)}
+        for sec in (1.95, 2.95, 5.5):
+            t, image = p.screenshot(timedelta(seconds=sec), torch.uint8)
+            assert t == timedelta(seconds=int(sec)) and torch.equal(image, ref[t])
+        t, image = p.screenshot(timedelta(seconds=4.88), torch.uint8, accurate=True)
+        assert t == timedelta(seconds=4.88) and torch.equal(image, ref[t])
+        for t, image, _ in p.screenshots(torch.uint8, timedelta(seconds=1.03)):
+            assert torch.equal(image, ref[t])
+
+
+@pytest.mark.parametrize("src,gop,ms", [
+    ("color=blue:size=192x128:rate=25:duration=5", 12, 1200),
+    ("testsrc2=size=192x128:rate=30000/1001:duration=5", 16, 520),
+])
+def test_mpeg_ps_sparse_timestamps_and_resume(media, src, gop, ms):
+    path = media(f"sparse{gop}.mpg", "-c:v", "mpeg2video", "-bf", "2", "-g", str(gop),
+                 "-threads", "2", src=src)
+    interval = timedelta(milliseconds=ms)
+    with Player(path) as p:
+        ref = {p.track.pts2time(t): frame for t, frame in p.frames(torch.uint8)}
+        at = timedelta(milliseconds=1204)
+        t, image = p.screenshot(at, torch.uint8, accurate=True)
+        assert t == max(k for k in ref if k <= at) and torch.equal(image, ref[t])
+        shots = list(p.screenshots(torch.uint8, interval))
+        assert any(kts is not None for _, _, kts in shots)
+        for t, image, kts in shots:
+            assert torch.equal(image, ref[t])
+            if kts is not None:
+                start = p.track.time2pts(kts)
+                resumed, frame, _ = next(p.screenshots(torch.uint8, interval, start_kts=start))
+                assert resumed == t and torch.equal(frame, image)
+
+
+def test_suspended_iterator_at_interpreter_shutdown(media):
+    script = """
+import sys, time, torch
+from nvidia_codec.utils import Player
+p = Player(sys.argv[1])
+frames = p.frames(torch.uint8, queue_size=1)
+next(frames)
+time.sleep(.1)
+"""
+    proc = subprocess.run([os.sys.executable, "-c", script, _h264(media)],
+                          capture_output=True, text=True, timeout=60, check=True)
+    assert "Exception ignored" not in proc.stderr and "PythonFinalizationError" not in proc.stderr
+
+
+def test_resume_after_cancelling_during_packet_read(media, monkeypatch):
+    import threading
+
+    path = media("cancel.mp4", "-c:v", "libx264", "-bf", "0", "-g", "100", needs="libx264")
+    with Player(path) as p:
+        ref = dict(p.frames(torch.uint8))
+        reached, cancelled = threading.Event(), threading.Event()
+        read_packets = p.track.fc.read_packets
+
+        def slow_read(stream):
+            for i, pkt in enumerate(read_packets(stream)):
+                if i == 4 and not reached.is_set():
+                    reached.set()
+                    assert cancelled.wait(10)
+                yield pkt
+
+        monkeypatch.setattr(p.track.fc, "read_packets", slow_read)
+        frames = p.frames(torch.uint8, start=timedelta(0))
+        next(frames)
+        assert reached.wait(10)
+        queue = p._worker[1]
+        shutdown = queue.shutdown
+
+        def cancel(*args, **kwargs):
+            shutdown(*args, **kwargs)
+            cancelled.set()
+
+        monkeypatch.setattr(queue, "shutdown", cancel)
+        frames.close()
+        rest = list(p.frames(torch.uint8))
+        assert len(rest) >= 65
+        assert all(torch.equal(f, ref[t]) for t, f in rest)
+
+
+@pytest.mark.parametrize("codec", ["libx264", "mpeg4"])
+def test_remuxed_avi_uses_original_frame_clock(media, codec):
+    mp4 = media(f"ntsc-{codec}.mp4", "-c:v", codec, "-g", "12", "-bf", "2", needs=codec,
+                src="testsrc2=size=192x128:rate=30000/1001:duration=2")
+    path = media(f"ntsc-{codec}.avi", "-c", "copy", inputs=["-i", mp4])
+    with Player(path) as p:
+        frames = dict(p.frames(torch.uint8))
+        assert len(frames) == 60
+        tick = float(p.track._time_base)
+        for i, pts in enumerate(frames):
+            assert abs(p.track.pts2time(pts).total_seconds() - i * 1001 / 30000) <= tick + 1e-6
+        for i in (0, 10, 11, 12, 13, 23, 24, 58, 59):
+            pts = list(frames)[i]
+            at = p.track.pts2time(pts) + timedelta(milliseconds=1)
+            t, image = p.screenshot(at, torch.uint8, accurate=True)
+            assert t == p.track.pts2time(pts) and torch.equal(image, frames[pts])
+
+
+def test_avi_open_gop_starts_at_independent_picture(media):
+    path = media("open.avi", "-c:v", "libx264", "-bf", "3", "-g", "12",
+                 "-x264-params", "open-gop=1", needs="libx264")
+    with Player(path) as p:
+        ref = {p.track.pts2time(pts): f for pts, f in p.frames(torch.uint8)}
+        for i in (9, 10, 11, 12, 21, 22, 23, 24, 58, 59):
+            target = timedelta(seconds=i / FPS)
+            t, frame = p.screenshot(target, torch.uint8, accurate=True)
+            assert t == target and torch.equal(frame, ref[t])
+        window = list(p.frames(torch.uint8, start_pts=10, end_pts=12))
+        assert [pts for pts, _ in window] == [10, 11, 12]
+        for t, image, _ in p.screenshots(torch.uint8, timedelta(milliseconds=400)):
+            assert torch.equal(image, ref[t])
+
+
+def test_matroska_resume_uses_cue_timestamp(media):
+    mp4 = media("cues.mp4", "-c:v", "libx264", "-bf", "3", "-g", "12", "-sc_threshold", "0",
+                src="testsrc2=size=224x176:rate=30000/1001:duration=4", needs="libx264")
+    path = media("cues.mkv", "-c", "copy", inputs=["-i", mp4])
+    interval = timedelta(milliseconds=700)
+    with Player(path) as p:
+        shots = list(p.screenshots(torch.uint8, interval))
+        markers = [(i, kts) for i, (_, _, kts) in enumerate(shots) if kts is not None]
+        assert len(markers) >= 8
+        for i, kts in markers[::3]:
+            resumed = list(p.screenshots(torch.uint8, interval, start_kts=p.track.time2pts(kts)))
+            assert [x[0] for x in resumed] == [x[0] for x in shots[i:]]
+            assert all(torch.equal(a[1], b[1]) for a, b in zip(resumed, shots[i:]))

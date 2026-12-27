@@ -15,6 +15,7 @@ from . import cuda
 from .nvcuvid import *
 from .. import CodecNotSupportedError
 from ctypes import *
+import operator
 import weakref
 
 import logging
@@ -22,6 +23,84 @@ import logging
 log = logging.getLogger(__name__)
 
 nvcuvid = cuda.load_library("libnvcuvid.so.1", "libnvcuvid.so")
+
+
+def _integer(value, name):
+    # Keep integer-like values (e.g. NumPy scalars), doing all arithmetic
+    # in Python before assigning to the narrower fields in the C structs.
+    if not isinstance(value, bool):
+        try:
+            return operator.index(value)
+        except TypeError:
+            pass
+    raise ValueError(f"{name} must be an integer, got {value!r}")
+
+
+def validate_num_pictures(value, minimum):
+    """Validate the picture count before allocating decoder buffers."""
+    count = _integer(value, "num_pictures")
+    minimum = max(1, minimum)
+    if not minimum <= count <= 32:
+        raise ValueError(f"num_pictures must be between {minimum} and 32, got {count}")
+    return count
+
+
+def _full_rect(height, width):
+    return {"left": 0, "top": 0, "right": width, "bottom": height}
+
+
+def _checked_rect(name, rect, height, width):
+    try:
+        r = {key: _integer(rect[key], f"{name}.{key}")
+             for key in ("left", "top", "right", "bottom")}
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"{name} must supply left, top, right and bottom") from exc
+    if not (0 <= r["left"] < r["right"] <= width
+            and 0 <= r["top"] < r["bottom"] <= height):
+        raise ValueError(f"{name} must be a nonempty rectangle inside {width}x{height}, got {r}")
+    return r
+
+
+def _checked_size(size):
+    try:
+        height, width = size
+    except (TypeError, ValueError) as exc:
+        raise ValueError("target_size must return (height, width)") from exc
+    height = _integer(height, "target_size height")
+    width = _integer(width, "target_size width")
+    # SRECT uses signed shorts. Allow space for rounding an odd size up to even.
+    if not (1 <= height <= 32766 and 1 <= width <= 32766):
+        raise ValueError(f"target_size dimensions must be in [1, 32766], got {height}x{width}")
+    return height, width
+
+
+def _check_target_alignment(rect, width, surface_format):
+    # With padding on either side, NVDEC rounds the x coordinates
+    # down to whole 4-byte words. Full-width output has no such restriction.
+    if rect["left"] != 0 or rect["right"] != width:
+        step = 4 if surface_format in (cudaVideoSurfaceFormat.NV12, cudaVideoSurfaceFormat.YUV444) else 2
+        if rect["left"] % step or rect["right"] % step:
+            raise ValueError(f"target_rect left and right must be multiples of {step} "
+                             "unless the rectangle spans the full width")
+    if rect["top"] % 2 or rect["bottom"] % 2:
+        raise ValueError("target_rect top and bottom must be even unless the rectangle spans the full height")
+
+
+def _sequence_settings(vf):
+    """Values used to configure decoding, cropping and colour conversion."""
+    da = vf.display_area
+    signal = vf.video_signal_description
+    return {
+        "codec": vf.codec,
+        "coded_width": vf.coded_width,
+        "coded_height": vf.coded_height,
+        "display_area": (da.left, da.top, da.right, da.bottom),
+        "chroma_format": vf.chroma_format,
+        "bit_depth_luma_minus8": vf.bit_depth_luma_minus8,
+        "progressive_sequence": vf.progressive_sequence,
+        "matrix_coefficients": signal.matrix_coefficients,
+        "video_full_range_flag": signal.video_full_range_flag,
+    }
 
 
 class Surface:
@@ -251,26 +330,23 @@ class BaseDecoder:
         vf = pVideoFormat.contents
 
         if self.cuvid_decoder:
-            essential = [
-                "codec",
-                "coded_width",
-                "coded_height",
-                "chroma_format",
-                "bit_depth_luma_minus8",
-            ]
+            current = _sequence_settings(self.video_format)
             mismatches = [
-                (f, getattr(self.video_format, f), getattr(vf, f))
-                for f in essential
-                if getattr(self.video_format, f) != getattr(vf, f)
+                (key, current[key], value)
+                for key, value in _sequence_settings(vf).items()
+                if current[key] != value
             ]
+            # A new SPS can require more reference pictures at the same size.
+            allocated = self.decode_create_info.ulNumDecodeSurfaces
+            if vf.min_num_decode_surfaces > allocated:
+                mismatches.append(("decode_surfaces", allocated, vf.min_num_decode_surfaces))
             if not mismatches:
-                return self.decode_create_info.ulNumDecodeSurfaces
+                return allocated
             diff = ", ".join(f"{k}: {old} -> {new}" for k, old, new in mismatches)
             if self.video_format.codec != vf.codec:
                 # the parser itself is per-codec; nothing to recreate
                 raise Exception(f"codec changed mid-stream: {diff}")
-            # The stream switched resolution / chroma format / bit depth. By
-            # the time the parser reports the new sequence it has already
+            # By the time the parser reports the new sequence it has already
             # displayed every picture of the old one, so the old decoder can
             # be replaced — once nobody is still using its pictures.
             log.info(f"sequence changed mid-stream ({diff}); recreating the decoder")
@@ -292,13 +368,11 @@ class BaseDecoder:
             raise CodecNotSupportedError(
                 f"Codec not supported: {cudaVideoCodec(vf.codec)}"
             )
-        assert vf.coded_width <= caps.nMaxWidth, "width too large"
-        assert vf.coded_height <= caps.nMaxHeight, "height too large"
-        assert vf.coded_width >= caps.nMinWidth, "width too small"
-        assert vf.coded_height >= caps.nMinHeight, "height too small"
-        assert ((vf.coded_width + 15) >> 4) * (
-            (vf.coded_height + 15) >> 4
-        ) <= caps.nMaxMBCount, "too many macroblocks"
+        if not (caps.nMinWidth <= vf.coded_width <= caps.nMaxWidth
+                and caps.nMinHeight <= vf.coded_height <= caps.nMaxHeight):
+            raise CodecNotSupportedError(f"Unsupported coded size {vf.coded_width}x{vf.coded_height}")
+        if ((vf.coded_width + 15) // 16) * ((vf.coded_height + 15) // 16) > caps.nMaxMBCount:
+            raise CodecNotSupportedError("Too many macroblocks for this decoder")
 
         supported_surface_formats = []
         for surface_format in range(4):
@@ -319,76 +393,68 @@ class BaseDecoder:
                 p["chroma_format"], p["bit_depth"], p["supported_surface_formats"],
                 allow_high=self.allow_high,
             ),
-            "cropping": lambda height, width: {
-                "left": 0,
-                "right": width,
-                "top": 0,
-                "bottom": height,
-            },
+            "cropping": _full_rect,
             "target_size": lambda cropped_height, cropped_width: (
                 cropped_height,
                 cropped_width,
             ),
-            "target_rect": lambda target_height, target_width: {
-                "left": 0,
-                "right": target_width,
-                "top": 0,
-                "bottom": target_height,
-            },
+            "target_rect": _full_rect,
         }
 
         decision |= self.decide(p)
+        num_pictures = validate_num_pictures(decision["num_pictures"], vf.min_num_decode_surfaces)
+        num_surfaces = _integer(decision["num_surfaces"], "num_surfaces")
+        if not 0 <= num_surfaces <= c_ulong(-1).value:
+            raise ValueError("num_surfaces must fit in an unsigned long")
+        if decision["surface_format"] not in supported_surface_formats:
+            raise ValueError(f"Unsupported surface_format {decision['surface_format']}")
+
         # The picture size of THIS sequence, straight from the parser — not
         # self.height / self.width, which subclasses may answer from container
         # metadata while no decoder exists (as is the case right here).
         da = vf.display_area
-        c = decision["cropping"](da.bottom - da.top, da.right - da.left)
-        target_height, target_width = decision["target_size"](
-            c["bottom"] - c["top"], c["right"] - c["left"]
-        )
-        tr = decision["target_rect"](target_height, target_width)
+        height, width = da.bottom - da.top, da.right - da.left
+        c = _checked_rect("cropping", decision["cropping"](height, width), height, width)
+        # NVDEC rounds the source origin down, even for planar 4:4:4.
+        # On >8-bit input it can shift only the chroma when producing NV12.
+        # Include any offset signalled by the sequence header. Odd crop
+        # *sizes* are fine.
+        left, top = da.left + c["left"], da.top + c["top"]
+        x_step = 4 if (vf.bit_depth_luma_minus8
+                       or vf.chroma_format == cudaVideoChromaFormat.YUV444) else 2
+        if left % x_step or top % 2:
+            raise ValueError("cropping origin in the coded frame must have left divisible by "
+                             f"{x_step} and even top, got ({left}, {top})")
+        src_width, src_height = c["right"] - c["left"], c["bottom"] - c["top"]
+        target_height, target_width = _checked_size(decision["target_size"](src_height, src_width))
+        tr = _checked_rect("target_rect", decision["target_rect"](target_height, target_width),
+                           target_height, target_width)
 
         # NVDEC only fills even-sized rectangles: asked for an odd width or
         # height it leaves the last column / row black. So the surface is
         # always allocated on the next even size, and consumers crop back to
         # target_width x target_height (see Surface).
         even = lambda x: (x + 1) & ~1
-        src_width, src_height = c["right"] - c["left"], c["bottom"] - c["top"]
         surface_width, surface_height = even(target_width), even(target_height)
-        full_rect = tr == {"left": 0, "right": target_width, "top": 0, "bottom": target_height}
-        if full_rect and (surface_width, surface_height) != (target_width, target_height):
-            if (target_width, target_height) == (src_width, src_height):
-                # No scaling requested: widen the SOURCE rectangle onto the
-                # even grid as well, so the copy stays 1:1 and the cropped
-                # result is sample-exact. The extra column / row comes from
-                # the decoder's own padding and is cropped away.
-                src_width, src_height = surface_width, surface_height
-            # else: the source is scaled onto the even surface and one output
-            # column / row is cropped — a stretch of at most one pixel.
-            tr = {"left": 0, "right": surface_width, "top": 0, "bottom": surface_height}
-        self._target_size = (target_width, target_height)
+        # Preserve 1:1 sampling on each unscaled axis independently.
+        # Letterbox padding on the other axis does not change that ratio.
+        if tr["left"] == 0 and tr["right"] == target_width:
+            if src_width == target_width:
+                src_width = surface_width
+            tr["right"] = surface_width
+        if tr["top"] == 0 and tr["bottom"] == target_height:
+            if src_height == target_height:
+                src_height = surface_height
+            tr["bottom"] = surface_height
+        _check_target_alignment(tr, surface_width, decision["surface_format"])
 
-        assert (
-            decision["num_pictures"] <= 32
-        ), f"number of pictures {decision['num_pictures']} > 32 max"
-        assert (
-            decision["surface_format"] in supported_surface_formats
-        ), f"surface format {decision['surface_format']} not supported for codec {caps.eCodecType} chroma {caps.eChromaFormat} depth {caps.nBitDepthMinus8 + 8}"
-        assert decision["num_surfaces"] >= 0, "number of surfaces must be non-negative"
-        display_area = SRECT(
-            left=da.left + c["left"],
-            top=da.top + c["top"],
-            right=da.left + c["left"] + src_width,
-            bottom=da.top + c["top"] + src_height,
-        )
-        target_rect = SRECT(
-            left=tr["left"], top=tr["top"], right=tr["right"], bottom=tr["bottom"]
-        )
+        display_area = SRECT(left=left, top=top, right=left + src_width, bottom=top + src_height)
+        target_rect = SRECT(**tr)
 
         self.decode_create_info = CUVIDDECODECREATEINFO(
             ulWidth=vf.coded_width,
             ulHeight=vf.coded_height,
-            ulNumDecodeSurfaces=decision["num_pictures"],
+            ulNumDecodeSurfaces=num_pictures,
             CodecType=vf.codec,
             ChromaFormat=vf.chroma_format,
             ulCreationFlags=cudaVideoCreateFlags.PreferCUVID,
@@ -405,7 +471,7 @@ class BaseDecoder:
             ),
             ulTargetWidth=surface_width,
             ulTargetHeight=surface_height,
-            ulNumOutputSurfaces=decision["num_surfaces"],
+            ulNumOutputSurfaces=num_surfaces,
             vidLock=None,
             target_rect=target_rect,
             enableHistogram=0,
@@ -418,8 +484,9 @@ class BaseDecoder:
                 )
             )
 
+        self._target_size = (target_width, target_height)
         log.debug("sequence successful")
-        return decision["num_pictures"]
+        return num_pictures
 
     @property
     def codec(self):
